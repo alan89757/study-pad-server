@@ -25,7 +25,7 @@
     "db:migrate": "node scripts/migrate.mjs",
     "db:backup": "node scripts/backup-schema.mjs",
     "deploy:package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-deploy.ps1",
-    "test": "pnpm build && node --test test/domain.test.mjs test/auth.test.mjs test/schemas.test.mjs",
+    "test": "pnpm build && node --test test/domain.test.mjs test/auth.test.mjs test/schemas.test.mjs test/tokens.test.mjs",
     "test:e2e": "pnpm build && node --test test/api.test.mjs",
     "smoke": "node scripts/smoke.mjs"
   },

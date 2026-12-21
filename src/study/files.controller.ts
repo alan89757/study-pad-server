@@ -4,6 +4,7 @@ import { createReadStream } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import type { Request, Response } from 'express';
 import { BEARER_TOKEN, tokenDigest, verifyFileAccess } from '../common/tokens.js';
+import { config } from '../config.js';
 import { DatabaseService } from '../database/database.service.js';
 import { ErrorsService } from './errors.service.js';
 
@@ -39,7 +40,7 @@ export class FilesController {
       return;
     }
 
-    const signed = verifyFileAccess(fileId, exp, sig);
+    const signed = verifyFileAccess(fileId, exp, sig, config.API_KEY);
     if (!signed) {
       // 没有有效签名时，必须是有大会话且确实拥有该文件。
       const match = BEARER_TOKEN.exec(request.header('authorization') ?? '');

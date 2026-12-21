@@ -62,7 +62,15 @@ export class ApiKeyGuard implements CanActivate {
     // 因此带有效签名的照片请求可以完全免头：签名由 API_KEY 用 HMAC 签发，
     // 已限定到具体 fileId 且带过期时间，密钥本身不出现在 URL 里。
     const match = FILE_ROUTE.exec(request.path ?? '');
-    if (match && verifyFileAccess(Number(match[1]), request.query.exp as string | undefined, request.query.sig as string | undefined)) {
+    if (
+      match &&
+      verifyFileAccess(
+        Number(match[1]),
+        request.query.exp as string | undefined,
+        request.query.sig as string | undefined,
+        config.API_KEY,
+      )
+    ) {
       return true;
     }
 

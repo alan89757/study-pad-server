@@ -127,7 +127,11 @@ export class ErrorsService {
     if (rows.length === 0) throw new NotFoundException('错题不存在');
     const fileId = rows[0].file_id;
     if (fileId === null) return null;
-    const signed = signFileAccess(Number(fileId), config.FILE_URL_TTL_SECONDS);
+    const signed = signFileAccess(
+      Number(fileId),
+      config.FILE_URL_TTL_SECONDS,
+      config.API_KEY,
+    );
     return signed
       ? `/files/${fileId}?exp=${signed.exp}&sig=${signed.sig}`
       : `/files/${fileId}`;
