@@ -68,7 +68,10 @@ try {
   (Get-Content -Path $sqlFile -Raw).Replace('__APP_PASSWORD__', $appPwd) |
     Set-Content -Path $tmpSql -Encoding utf8
 
-  & $mysql "--defaults-extra-file=$tmpCnf" '--default-character-set=utf8mb4' '-e' "source $tmpSql"
+  # mysql 客户端会解析 source 路径里的反斜杠（C:\Users\... 会被当成 \`、\U 等命令），
+  # 必须转成正斜杠，否则首次执行就报 "Unknown command"。
+  $fwdSql = $tmpSql -replace '\\', '/'
+  & $mysql "--defaults-extra-file=$tmpCnf" '--default-character-set=utf8mb4' '-e' "source $fwdSql"
   if ($LASTEXITCODE -ne 0) { throw "建库失败，退出码 $LASTEXITCODE" }
 }
 finally {

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 
@@ -17,6 +18,15 @@ const schema = z
     DB_USER: z.string().min(1),
     DB_PASSWORD: z.string().min(1),
     DB_NAME: z.string().regex(identifier),
+    /**
+     * MySQL 8.4 默认 caching_sha2_password：非 TLS 连接的首次认证需要
+     * 向服务端索取 RSA 公钥，mysql2 默认拒绝（PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED）。
+     * 服务端认证缓存会在 MySQL 重启后清空，因此"重启即断连"是真实风险，
+     * 必须默认走 TLS，而不是靠 allowPublicKeyRetrieval 绕过。
+     */
+    DB_SSL: z.enum(['preferred', 'required', 'disabled']).default('preferred'),
+    // DB_SSL=required 时提供 CA 证书路径（如阿里云 RDS 的 ApsaraDB 证书）。
+    DB_SSL_CA: z.string().default(''),
     CORS_ORIGINS: z.string().default('http://localhost:8081'),
     API_KEY: z.string().default(''),
     // 首个管理员账号由部署方提供，代码里不存在任何默认口令。
@@ -75,5 +85,27 @@ export const config = {
   corsOrigins: result.data.CORS_ORIGINS.split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
+  /**
+   * mysql2 的 ssl 选项：
+   *   preferred → 加密但不校验自签证书（本机 / 同机 ECS 默认）
+   *   required  → 校验证书，需配 DB_SSL_CA（云上 RDS 建议）
+   *   disabled  → 不加密，此时必须允许公钥索取才能首次登录
+   */
+  dbSsl:
+    result.data.DB_SSL === 'disabled'
+      ? undefined
+      : result.data.DB_SSL === 'required'
+        ? {
+            rejectUnauthorized: true,
+            ...(result.data.DB_SSL_CA
+              ? { ca: readCa(result.data.DB_SSL_CA) }
+              : {}),
+          }
+        : { rejectUnauthorized: false },
+  allowPublicKeyRetrieval: result.data.DB_SSL === 'disabled',
 };
+
+function readCa(path: string): string {
+  return readFileSync(path, 'utf8');
+}
 export type AppConfig = typeof config;

@@ -26,13 +26,12 @@ import {
 import { createReadStream } from 'node:fs';
 import type { Request, Response } from 'express';
 import { currentUserId, SessionGuard, Versioned } from '../common/http.js';
-import { validate } from '../common/validate.js';
+import { validate, validateSnapshot } from '../common/validate.js';
 import { config } from '../config.js';
 import { ErrorsService } from './errors.service.js';
 import {
   errorCreateSchema,
   errorPatchSchema,
-  parseSnapshot,
   redemptionSchema,
   reviewSchema,
   sessionsBatchSchema,
@@ -83,7 +82,7 @@ export class StudyController {
   })
   async putSnapshot(@Req() request: Request, @Body() body: unknown) {
     const userId = currentUserId(request);
-    const input = parseSnapshot(body);
+    const input = validateSnapshot(body);
     const result = await this.study.putSnapshot(
       userId,
       input,

@@ -27,17 +27,34 @@ pnpm start:dev
 `scripts/setup-db.ps1` 需要一次 MySQL root 密码，用于创建 `study_pad` 库、`study_pad_app@127.0.0.1` 账号，
 并把 `study\_test\_%` 的建库权限授给该账号——因此**跑 e2e 也不需要 root**。
 
+### MySQL 8.4 的连接加密
+
+MySQL 8.4 默认认证插件是 `caching_sha2_password`：非 TLS 连接的首次认证要向服务端索取 RSA 公钥，
+而 mysql2 默认拒绝。服务端认证缓存会在 MySQL 重启后清空，所以**不能靠"先手动连一次"糊过去**。
+本项目用 `DB_SSL` 控制：
+
+| `DB_SSL` | 行为 | 适用 |
+| --- | --- | --- |
+| `preferred`（默认） | 走 TLS，但不校验自签证书 | 本机、同机 ECS 自建 MySQL |
+| `required` | 走 TLS 并校验证书，需配 `DB_SSL_CA=/path/ApsaraDB-CA-Chain.pem` | 云上 RDS（推荐） |
+| `disabled` | 不加密，改开 `allowPublicKeyRetrieval` | 仅排障，不建议生产 |
+
 ## 验证
 
 ```powershell
 pnpm typecheck
+pnpm lint
 pnpm test        # 纯函数与载荷：日期口径、积分幂等键、快照拒收账本字段
 pnpm test:e2e    # 真实 MySQL：随机临时库 study_test_*，跑完自动 DROP
 pnpm smoke       # 对已运行实例做只读冒烟
 ```
 
-e2e 覆盖：鉴权与跨账号隔离、ETag/428/409 并发、快照重复上行不重复计分、每日全勤只发一次、
-错题重做的 `+5/+10` 幂等与删除回收、照片真实类型嗅探与鉴权下载、统计字段齐备、进程重启持久化、迁移重跑安全。
+当前状态：单元 25 + 端到端 29 全绿，lint 0 错，`pnpm smoke` 对真实运行实例 11 项全通过。
+
+e2e 覆盖：鉴权与跨账号隔离、ETag/428/409 并发、快照重复上行不重复计分、**GET→PUT 往返自洽**、
+每日全勤只发一次、错题重做 `+5/+10` 幂等与删除回收、**回收致负余额返回 400**、
+照片真实类型嗅探与鉴权下载、统计字段齐备、进程重启持久化、迁移重跑安全、
+**整轮测试服务端零 500**。
 
 ## 数据边界
 

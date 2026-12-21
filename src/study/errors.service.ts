@@ -292,24 +292,21 @@ export class ErrorsService {
         throw new NotFoundException('错题不存在');
       }
       const fileId = rows[0].file_id;
+      // 必须**先**回收积分再删错题：study_error_reviews 对 study_errors 是
+      // ON DELETE CASCADE，一旦删了错题行， reviews 连带消失，
+      // 之后再按 reviews 找 ref_id 就什么都查不到，分数永久留在账上。
+      const reclaim = `
+        DELETE FROM study_point_events
+         WHERE user_id = ? AND ref_id IN (
+           SELECT CONCAT(?, id) FROM study_error_reviews
+            WHERE user_id = ? AND error_id = ?
+         )`;
+      await conn.execute(reclaim, [userId, 'review:', userId, id]);
+      await conn.execute(reclaim, [userId, 'master:', userId, id]);
       await conn.execute(
         'DELETE FROM study_errors WHERE user_id = ? AND id = ?',
         [userId, id],
       );
-      // 该错题带来的分数一并回收。
-      await conn.execute(
-        `DELETE FROM study_point_events
-          WHERE user_id = ? AND ref_id IN
-            (SELECT CONCAT('review:', id) FROM study_error_reviews WHERE user_id = ? AND error_id = ?)`,
-        [userId, userId, id],
-      );
-      await conn.execute(
-        `DELETE FROM study_point_events
-          WHERE user_id = ? AND ref_id IN
-            (SELECT CONCAT('master:', id) FROM study_error_reviews WHERE user_id = ? AND error_id = ?)`,
-        [userId, userId, id],
-      );
-      // study_error_reviews 由 ON DELETE CASCADE 处理。
       let fileRemoved = false;
       if (fileId !== null) {
         const [stillUsed] = await conn.execute<
@@ -329,8 +326,10 @@ export class ErrorsService {
           }
         }
       }
+      // 账本事件已回收，必须同步物化余额，否则快照里的 points 是旧值。
+      const points = await this.recompute(conn, userId);
       await conn.commit();
-      return { success: true, fileRemoved };
+      return { success: true, fileRemoved, points };
     } catch (error) {
       await conn.rollback().catch(() => undefined);
       throw error;
@@ -534,7 +533,9 @@ export class ErrorsService {
         bytes: buffer.length,
         mime: kind.mime,
         reused: existing.length > 0,
-        url: `/api/files/${fileId}`,
+        // 路径相对 API 根（客户端拼 baseUrl，baseUrl 已含 /api 前缀），
+        // 返回带前缀的路径会让客户端拼出 /api/api/files/...。
+        url: `/files/${fileId}`,
       };
     } catch (error) {
       await conn.rollback().catch(() => undefined);

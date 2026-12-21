@@ -1,10 +1,28 @@
 import 'dotenv/config';
+import { readFileSync } from 'node:fs';
 import mysql from 'mysql2/promise';
 
 const port = Number(process.env.DB_PORT ?? 3306);
 const host = process.env.DB_HOST ?? '127.0.0.1';
 const user = process.env.DB_USER;
 const password = process.env.DB_PASSWORD;
+
+/**
+ * 必须与 src/config.ts 的 dbSsl 保持同一套语义，
+ * 否则会出现"脚本能连、应用连不上"这种最难查的分裂。
+ */
+const dbSslMode = process.env.DB_SSL ?? 'preferred';
+export const dbSsl =
+  dbSslMode === 'disabled'
+    ? undefined
+    : dbSslMode === 'required'
+      ? {
+          rejectUnauthorized: true,
+          ...(process.env.DB_SSL_CA
+            ? { ca: readFileSync(process.env.DB_SSL_CA, 'utf8') }
+            : {}),
+        }
+      : { rejectUnauthorized: false };
 
 /** 连接业务库（DB_NAME）。 */
 export const dbOptions = {
@@ -13,6 +31,8 @@ export const dbOptions = {
   user,
   password,
   database: process.env.DB_NAME ?? 'study_pad',
+  ssl: dbSsl,
+  allowPublicKeyRetrieval: dbSslMode === 'disabled',
   charset: 'utf8mb4',
   timezone: 'Z',
   dateStrings: true,

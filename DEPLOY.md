@@ -47,14 +47,26 @@ pnpm install --frozen-lockfile
 ```bash
 mysql -u root -p <<'SQL'
 CREATE DATABASE IF NOT EXISTS study_pad CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+-- 两个主机都建：127.0.0.1 是否被反解成 localhost 取决于命名解析，
+-- 只建一个容易出现"命令行能连、应用连不上"的怪现象。
 CREATE USER IF NOT EXISTS 'study_pad_app'@'localhost' IDENTIFIED BY '在这里填一个随机长密码';
+CREATE USER IF NOT EXISTS 'study_pad_app'@'127.0.0.1' IDENTIFIED BY '与上面同一个密码';
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES, DROP
   ON study_pad.* TO 'study_pad_app'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES, DROP
+  ON study_pad.* TO 'study_pad_app'@'127.0.0.1';
 FLUSH PRIVILEGES;
 SQL
 ```
 
-> ECS 上**不需要** `study\_test_%` 那条授权——e2e 只在本机跑，不上生产。
+> ECS 上**不需要** `study\_test\_%` 那条授权——e2e 只在本机跑，不上生产。
+
+> **MySQL 8.4 认证**：默认插件 `caching_sha2_password` 在非 TLS 下需要索取 RSA 公钥，
+> mysql2 默认拒绝，且服务端认证缓存会在 MySQL 重启后清空。因此 `.env` 里保持
+> `DB_SSL=preferred`（默认值）即可；若用云 RDS，建议 `DB_SSL=required` 并配 `DB_SSL_CA`。
+
+> **不要用 ORM 的 schema sync**。Linux 侧表名**大小写敏感**（`lower_case_table_names=0`），
+> 本项目标识符已统一小写；e2e 正是在一个 `lower_case_table_names=0` 的实例上验证通过的。
 
 ### 1.2 生产环境变量
 
@@ -73,6 +85,7 @@ vi .env
 | `PORT` | `3001` | 别和 tomato 的 3000 撞 |
 | `DB_HOST` | `127.0.0.1` | 自建 MySQL；若用 RDS 改成内网地址 |
 | `DB_NAME` / `DB_USER` | `study_pad` / `study_pad_app` | 库名只允许 `[a-zA-Z0-9_]` |
+| `DB_SSL` | `preferred`（默认）或 `required` | 8.4 的 `caching_sha2_password` 必须走 TLS；`required` 需配 `DB_SSL_CA` |
 | `DB_PASSWORD` | 随机值 | 非空 |
 | `API_KEY` | `openssl rand -hex 48` | **≥ 32 字符**，否则启动失败 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 你的家长账号 | **必填**，密码为 `123456` 会被拒绝启动 |

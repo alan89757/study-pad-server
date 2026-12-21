@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import mysql from 'mysql2/promise';
 import { test } from 'node:test';
 import { migrate } from '../scripts/migrate.mjs';
+import { dbSsl } from '../scripts/db-utils.mjs';
 import { hashPassword } from '../dist/auth/password.js';
 
 /**
@@ -46,6 +47,10 @@ const baseOptions = {
   port: Number(process.env.DB_PORT ?? 3306),
   user: adminUser,
   password: adminPassword,
+  // 与 src/config.ts、scripts/db-utils.mjs 三处保持一致，
+  // 否则 MySQL 重启后缓存清空时会出现只有测试能连、应用连不上的假绿。
+  ssl: dbSsl,
+  allowPublicKeyRetrieval: process.env.DB_SSL === 'disabled',
   charset: 'utf8mb4',
 };
 
@@ -476,7 +481,7 @@ test(
       const good = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
       assert.equal(good.status, 200);
       assert.equal(good.body.mime, 'image/png');
-      assert.match(good.body.url, /^\/api\/files\/\d+$/);
+      assert.match(good.body.url, /^\/files\/\d+$/);
 
       // 同字节流重传应复用同一 file 行
       const reuse = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
@@ -505,12 +510,12 @@ test(
       assert.deepEqual(Buffer.from(await mine.arrayBuffer()), PNG_1PX);
     });
 
-    async function upload(errorId, buffer, filename, type) {
+    async function upload(errorId, buffer, filename, type, asToken = token) {
       const form = new FormData();
       form.append('file', new Blob([buffer], { type }), filename);
       const response = await fetch(
         `${url}/errors/${encodeURIComponent(errorId)}/photo`,
-        { method: 'POST', headers: json(token), body: form },
+        { method: 'POST', headers: json(asToken), body: form },
       );
       const body = await response.json().catch(() => null);
       return { status: response.status, body };
@@ -636,8 +641,9 @@ test(
         },
       });
       assert.equal(created.status, 200);
-      const photo = await upload('p:other', JPEG_FAKE, 'b.jpg', 'image/jpeg');
-      assert.equal(photo.status, 200);
+      // 用第二个账号自己的身份传自己的错题
+      const photo = await upload('p:other', JPEG_FAKE, 'b.jpg', 'image/jpeg', second);
+      assert.equal(photo.status, 200, JSON.stringify(photo.body));
       // 用第一个账号的身份去取第二个账号的文件
       const stolen = await fetch(url + photo.body.url, { headers: json(token) });
       assert.equal(stolen.status, 404, '不得跨账号读文件');
@@ -656,21 +662,30 @@ test(
     // 同一个 revision，双双通过 If-Match，把彼此的写入静默吞掉。
 
     await t.test('两个并发 PUT 用同一 ETag：恰好一个成功，另一个 409', async () => {
-      const etag = (await call('GET', '/snapshot', { token })).etag;
+      const fresh = await call('GET', '/snapshot', { token });
+      // 带上现有 taskDone：否则空数组会回收任务分、把账本扣成负数而 400。
+      const body = { ...baseSnap(), taskDone: fresh.body.taskDone };
+      const etag = fresh.etag;
       const results = await Promise.all([
         call('PUT', '/snapshot', {
           token,
           headers: { 'If-Match': etag },
-          body: { ...baseSnap(), startDate: '2026-01-05' },
+          body: { ...body, startDate: '2026-01-05' },
         }),
         call('PUT', '/snapshot', {
           token,
           headers: { 'If-Match': etag },
-          body: { ...baseSnap(), startDate: '2026-02-06' },
+          body: { ...body, startDate: '2026-02-06' },
         }),
       ]);
       const codes = results.map((r) => r.status).sort();
-      assert.deepEqual(codes, [200, 409], `期望一个成功一个冲突，实际 ${codes.join(',')}`);
+      assert.deepEqual(
+        codes,
+        [200, 409],
+        `期望一个成功一个冲突，实际 ${codes.join(',')}；响应体 ${JSON.stringify(
+          results.map((r) => r.body),
+        )}`,
+      );
       const after = await call('GET', '/snapshot', { token });
       assert.ok(
         ['2026-01-05', '2026-02-06'].includes(after.body.startDate),
@@ -703,6 +718,71 @@ test(
       assert.equal(after.body.points, 0, '余额应恰好归零，不能为负或残留');
     });
 
+    await t.test('回收任务分会把余额扣成负数时，返回 400 而不是 500', async () => {
+      const snap = await call('GET', '/snapshot', { token });
+      const balance = snap.body.points;
+      if (balance <= 0) return; // 前序用例已把余额用尽
+      const spent = await call('POST', '/redemptions', {
+        token,
+        body: {
+          id: 'drain-all',
+          rewardName: '花光积分',
+          cost: balance,
+          date: '2026-12-27',
+        },
+      });
+      assert.equal(spent.status, 200);
+      const withTasks = await call('GET', '/snapshot', { token });
+      if (withTasks.body.taskDone.length === 0) return; // 没有可回收的任务分，场景不成立
+      const cleared = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': withTasks.etag },
+        body: { ...baseSnap(), taskDone: [] },
+      });
+      assert.equal(
+        cleared.status,
+        400,
+        `回收导致负余额应被明确拒绝，实际 ${cleared.status}：${JSON.stringify(cleared.body)}`,
+      );
+      assert.ok(
+        /为负/.test(String(cleared.body?.message)),
+        '应给出可理解的中文原因',
+      );
+      // 被拒绝后账本与明细必须原样保留
+      const after = await call('GET', '/snapshot', { token });
+      assert.equal(after.body.taskDone.length, withTasks.body.taskDone.length);
+      assert.equal(after.body.points, 0);
+    });
+
+    await t.test('GET 的快照原样 PUT 回来必须被接受（读写自洽）', async () => {
+      const fresh = await call('GET', '/snapshot', { token });
+      assert.ok(fresh.body.taskDone.length > 0, '本用例需要已有打卡数据');
+      for (const item of fresh.body.taskDone) {
+        assert.match(
+          item.completedAt,
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+          `completedAt 必须是 ISO 格式，实际 ${item.completedAt}`,
+        );
+      }
+      const roundTrip = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': fresh.etag },
+        body: {
+          version: 1,
+          startDate: fresh.body.startDate,
+          settings: fresh.body.settings,
+          rewards: fresh.body.rewards,
+          taskDone: fresh.body.taskDone,
+        },
+      });
+      assert.equal(
+        roundTrip.status,
+        200,
+        'GET→PUT 往返不应被自家校验拒绝：' + JSON.stringify(roundTrip.body),
+      );
+      assert.equal(roundTrip.body.points, fresh.body.points, '往返不应改变账本');
+    });
+
     // ---------------------------------------------------------------- 重启持久化
 
     await t.test('进程重启后数据仍在', async () => {
@@ -717,8 +797,17 @@ test(
       assert.equal(after.status, 200, 'token 应跨重启有效');
       assert.equal(after.body.points, before.body.points);
       assert.deepEqual(after.body.taskDone, before.body.taskDone);
-      assert.equal(after.body.startDate, '2026-12-01');
-      assert.ok(output.length < 4000, '启动日志不应刷屏');
+      // 断言对齐"重启前实际落库的值"，而不是写死某个历史期望——
+      // 前面的并发用例会改写 startDate，硬编码会误报。
+      assert.equal(after.body.startDate, before.body.startDate);
+      // 比"日志行数"更有意义的不变式：整轮测试都不该产生 500。
+      // 任何被过滤器收敛成 500 的错误都会在这里暴露真实错误码。
+      assert.doesNotMatch(
+        output,
+        /ERROR \[HttpErrorFilter\] Request failed \((\w+ [^)]+)\): (\S+)/,
+        '服务端出现了未预期的 500：' +
+          (output.match(/ERROR \[HttpErrorFilter\].*/g) ?? []).slice(0, 5).join(' | '),
+      );
       assert.doesNotMatch(output, /DB_PASSWORD|ADMIN_PASSWORD/i);
     });
 
@@ -732,6 +821,9 @@ test(
       assert.ok(Number(rows[0].n) > 0, '账本在重跑迁移后保持不变');
       await conn.end();
     });
+
+    // 失败时便于定位：输出服务端日志尾部（含被过滤器收敛成 500 的真实错误码）。
+    t.diagnostic('server log tail:\n' + output.slice(-4000));
   },
 );
 

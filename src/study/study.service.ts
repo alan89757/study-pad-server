@@ -9,7 +9,9 @@ import { DatabaseService } from '../database/database.service.js';
 import {
   addDays,
   computeStreak,
+  isDateKey,
   pointRef,
+  toIsoFromSql,
   toSqlDateTime,
   todayKey,
   weekStart,
@@ -178,7 +180,9 @@ export class StudyService {
         taskDone: taskRows.map((row) => ({
           date: row.date,
           taskKey: row.task_key,
-          completedAt: row.completed_at,
+          // 必须归一成 ISO：否则客户端把 GET 的结果原样 PUT 回来，
+          // 会被自家校验器以"时间必须是带毫秒的 ISO 8601"拒掉（读写不自洽）。
+          completedAt: toIsoFromSql(row.completed_at) ?? row.completed_at,
         })),
         rewards: rewardRows.map((row) => ({
           id: row.id,
@@ -191,7 +195,7 @@ export class StudyService {
           rewardName: row.reward_name,
           cost: row.cost,
           date: row.date,
-          createdAt: row.created_at,
+          createdAt: toIsoFromSql(row.created_at) ?? row.created_at,
         })),
       };
     } finally {
@@ -335,6 +339,15 @@ export class StudyService {
         [JSON.stringify(input.settings), input.startDate, userId],
       );
       const points = await recomputePoints(conn, userId);
+      // 快照回收任务分会连带扣账本。若孩子已经把这些分兑换掉，
+      // 回收后余额会变负——这不是可以静默发生的事，必须明确拒绝。
+      if (points < 0) {
+        await conn.rollback();
+        throw new BadRequestException(
+          `本次修改会回收 ${-points} 分，但已消耗的积分更多，会导致积分为负。` +
+            '请先在云端撤销相关兑换，或保留对应的打卡记录。',
+        );
+      }
       await conn.commit();
       return { revision: Number(state.revision) + 1, points };
     } catch (error) {
@@ -347,8 +360,9 @@ export class StudyService {
 
   /** 客户端判定"今天全做完了"，服务端靠唯一键保证 +20 只发一次。 */
   async awardDailyBonus(userId: number, date: string) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date))
-      throw new BadRequestException('date 必须是 YYYY-MM-DD');
+    // 必须用真历法校验：只写 \d{4}-\d{2}-\d{2} 会放过 2026-13-45，
+    // 而 INSERT IGNORE 又把 MySQL 的日期错误降级成警告，最终静默返回 200。
+    if (!isDateKey(date)) throw new BadRequestException('date 必须是合法日历日');
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();

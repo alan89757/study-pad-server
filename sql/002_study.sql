@@ -120,8 +120,11 @@ CREATE TABLE IF NOT EXISTS study_errors (
   INDEX idx_errors_subject (user_id, subject, kind),
   CONSTRAINT fk_errors_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
   CONSTRAINT fk_errors_file FOREIGN KEY (file_id) REFERENCES study_files (id) ON DELETE SET NULL,
+  -- 注意：MySQL 禁止 CHECK 约束引用带引用动作的外键列，
+  -- 所以这里只锁 kind 与 prompt 的关系；"题目错题不得挂文件"由服务层保证
+  -- （question 分支永远写 file_id = NULL，photo 分支永远写 prompt = NULL）。
   CONSTRAINT chk_errors_shape CHECK (
-    (kind = 'question' AND prompt IS NOT NULL AND file_id IS NULL)
+    (kind = 'question' AND prompt IS NOT NULL)
     OR (kind = 'photo' AND prompt IS NULL)
   )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

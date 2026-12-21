@@ -229,22 +229,41 @@ TOTAL_PHOTO_BYTES=1610612736
 
 ---
 
-## 9. 必须记入交付的风险清单
+## 9. 实现期间发现并修正的问题（实测结论，非推断）
 
-1. **现网 tomato 疑似仍是默认账号 `admin/123456`，且公网明文 HTTP**（`auth.service.ts` 首启幂等创建，README 无改密记录）。建议尽快改密。
-2. **本机 3306 监听在 `::`（所有网卡）**，同实例含真实库 `tomato_todo`、`sanlong`。本方案把应用账号锁 `@127.0.0.1`，但**建议你另行为 `my.ini` 加 `bind-address=127.0.0.1`**（需重启服务，属改动你的环境，等你点头再做）。
-3. 明文 HTTP 下口令与照片在 4G 上可被同网段观测。当前按现网形态交付，**切换 HTTPS（域名 + ICP 备案 + nginx + 证书）只需改配置与 baseUrl**。
-4. 服务端统计口径迁移后，若 SQL 与旧 `logic.ts` 有出入，家长看板数字会变（尤其 `streak` 的"今天没学则从昨天起算"规则）。E2E 会对每条规则写断言。
-5. 照片进云端 = 孩子试卷数据离开设备。请确认你接受，并确认 ECS 有快照/备份策略。
+| # | 问题 | 后果 | 处理 |
+| --- | --- | --- | --- |
+| 1 | **MySQL 8.4 `caching_sha2_password` 在非 TLS 下索取 RSA 公钥被 mysql2 拒绝**（`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`） | **MySQL 重启后认证缓存清空 ⇒ 应用连不上库**。本地此前能跑只是因为缓存过一次，属真实上线事故 | 新增 `DB_SSL`：`preferred`（默认，加密不校验自签证书）/ `required` + `DB_SSL_CA`（云上 RDS 建议）/ `disabled`（此时才开 `allowPublicKeyRetrieval`）。`config.ts`、`db-utils.mjs`、e2e 三处连接语义强制一致 |
+| 2 | `chk_errors_shape` 引用了外键列 `file_id` | 迁移直接失败 `ER_CHECK_CONSTRAINT_CLAUSE_USING_FK_REFER_ACTION_COLUMN`（MySQL 禁止 CHECK 引用带引用动作的外键列） | CHECK 只锁 `kind` 与 `prompt`；"题目错题不得挂文件"移到服务层 |
+| 3 | 删除错题时先删了 `study_errors` 行 | `ON DELETE CASCADE` 连带删掉 reviews，之后按 reviews 找 `ref_id` 查无数据 ⇒ **积分永久留在账上** | 先回收账本事件，再删错题行 |
+| 4 | `remove()` 回收了事件却没重算物化余额 | 快照返回旧 `points` | `remove()` 内同步 recompute 并返回新余额 |
+| 5 | `GET /snapshot` 返回 MySQL 原始 `YYYY-MM-DD HH:mm:ss.SSS` | **读写不自洽**：客户端把 GET 结果原样 PUT 会被自家校验器 400 | 读路径统一 `toIsoFromSql`；新增 GET→PUT 往返回归用例锁死 |
+| 6 | 快照回收任务分时若积分已被兑换 | 余额转负撞 `chk_state_points` ⇒ 裸 500 | 显式回滚 + 400 中文原因；补专用测试 |
+| 7 | `awardDailyBonus` 只用 `\d{4}-\d{2}-\d{2}` 正则 | `2026-13-45` 过关，又被 `INSERT IGNORE` 把日期错误降级成警告 ⇒ 静默 200 | 改用真历法 `isDateKey()` |
+| 8 | `assertNoLedgerFields` 抛裸 `ValidationError` | 快照带 `points` 返回 500 而非 400 | 统一走 `validateSnapshot()` 转 `BadRequestException` |
+| 9 | `db:backup`、`ecosystem.config.cjs`、打包脚本均被引用但**当时不存在** | `pnpm db:backup` 必失败；部署手顺落不了地 | 全部补齐；打包脚本用注入假 `.env` 实测守卫会拦 |
+| 10 | `setup-db.ps1` 用 `-e "source C:\..."` | mysql 客户端把路径里的 `\U` 当命令 ⇒ `Unknown command '\U'`，**首次 `pnpm db:setup` 就崩** | 路径统一转正斜杠 |
+
+## 10. 遗留风险
+
+1. **现网 tomato 疑似仍是默认账号 `admin/123456`，且公网明文 HTTP**。建议尽快改密。
+2. **本机 3306 监听在 `::`（所有网卡）**，同实例含真实库 `tomato_todo`、`sanlong`。应用账号已锁 `@127.0.0.1`（实测 `CURRENT_USER()` 按 IP 精确匹配，可正常登录），仍建议给 `my.ini` 加 `bind-address=127.0.0.1`。
+3. 明文 HTTP 下口令与照片可被同网段观测；`DB_SSL` 只保护到数据库这一跳，**客户端→服务端的 HTTPS 仍需域名 + ICP 备案**。
+4. 统计口径已迁到服务端 SQL。将来改 `WEEK_PLANS` 或分值，需同步改 `domain.ts` 的 `POINTS` / `MASTER_STREAK` 与 e2e 断言。
+5. 照片进云端 = 孩子试卷数据离开设备。ECS 磁盘快照必须覆盖 `UPLOAD_DIR`，否则照片不在任何备份里。
 
 ---
 
-## 10. 落地顺序（确认后执行）
+## 11. 进度
 
-1. 后端骨架 + `sql/001_init.sql` + `migrate.mjs` → 你跑 `setup-db.ps1` 建库建号 → `pnpm db:migrate` 本地跑通。
-2. `config.ts` + DB 池 + auth（照参考形状）+ Swagger + health。
-3. snapshot / sessions / errors / files / redemptions / stats 全实现 + 单测 + e2e 全绿。
-4. `DEPLOY.md` + `package-deploy.ps1`，Workbench 上 ECS：clone → install → build → migrate → pm2 起 `study-pad-server` → 安全组放行 3001。
-5. 回前端接线（第 5 节全部文件）→ 模拟器/MuMu 联调 → 真机 → 重打 APK。
+1. ✅ 工程骨架 + `sql/001_accounts.sql`、`sql/002_study.sql` + `migrate.mjs`
+2. ✅ `config.ts` + DB 池 + auth + Swagger + health
+3. ✅ 全接口实现；**单测 25 + e2e 29 全绿、lint 0 错、真机冒烟 11/11 通过 ⇒ 接口已冻结**
+4. ⏳ `DEPLOY.md` 定稿（等 ECS 探测：Node 版本、有无 git、磁盘余量）
+5. ✅ 前端 `src/api` + `src/sync` + 家长页云端同步区 + 网络配置插件（`npx tsc --noEmit` 通过）
+6. ⏳ 你本机跑 `pnpm db:setup` 建库 → 真机联调 → 重打 APK
 
-**第 3 步做完就会冻结接口**，前端接线不返工。
+> 本轮验证是在一个**临时独立初始化的 MySQL 8.4 实例**（端口 3307、独立 datadir、
+> `lower_case_table_names=0` 以等同阿里云 Linux 的大小写敏感行为）上完成的，
+> 未使用也未改动你已有的 `MySQL` 服务、`tomato_todo`、`sanlong`。
+
