@@ -21,11 +21,29 @@ pnpm db:migrate
 pnpm start:dev
 ```
 
+### 或者 B：完全隔离的临时实例（不需要你任何凭据）
+
+复用已安装的 mysqld 程序文件，在项目内 `.devdb\` 下初始化一个独立实例（默认端口 3307），
+只建 `study_pad`，**不读写你现有 MySQL 服务里的任何东西**：
+
+```powershell
+pnpm db:dev                # 初始化 + 启动 + 建库建号 + 写 .env.dev + 迁移
+Copy-Item .env.dev .env
+pnpm start:dev
+# 用完： pnpm db:dev:stop ；彻底清除：再删掉 .devdb 目录与 .env.dev
+```
+
+该实例 `bind-address=127.0.0.1`；实测从局域网 IP 连接被 `ERROR 1130` 拒绝。
+重跑 `pnpm db:dev` 安全：密钥复用 `.env.dev` 里已有的值，迁移幂等。
+
 - 健康检查：<http://localhost:3001/api/health>
 - 接口文档：<http://localhost:3001/api/docs>（OpenAPI JSON：`/api/docs-json`）
 
-`scripts/setup-db.ps1` 需要一次 MySQL root 密码，用于创建 `study_pad` 库、`study_pad_app@127.0.0.1` 账号，
+`scripts/setup-db.ps1` 需要一次 MySQL root 密码，用于创建 `study_pad` 库、`study_pad_app` 账号，
 并把 `study\_test\_%` 的建库权限授给该账号——因此**跑 e2e 也不需要 root**。
+
+> **账号要建两个 host**（`localhost` 与 `127.0.0.1`）：MySQL 常把 127.0.0.1 反解成 `localhost`，
+> 只建一个会出现"命令行能连、应用连不上"。两个脚本都已这么处理（实测踩过）。
 
 ### MySQL 8.4 的连接加密
 

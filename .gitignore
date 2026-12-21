@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 dist/
 *.tsbuildinfo
 .env
@@ -9,3 +9,6 @@ logs/
 sql/backups/
 *.log
 .DS_Store
+.devdb/
+.env.dev
+

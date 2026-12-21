@@ -7,21 +7,33 @@ CREATE DATABASE IF NOT EXISTS study_pad
   CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 
 -- 应用账号：仅允许本机连接。生产在 ECS 上同样是 127.0.0.1。
+-- 两个主机都要建：MySQL 常把 127.0.0.1 反解成 localhost，
+-- 只建其中一个会出现"命令行能连、应用连不上"（本仓库实测踩过）。
 CREATE USER IF NOT EXISTS 'study_pad_app'@'127.0.0.1'
   IDENTIFIED BY '__APP_PASSWORD__';
+CREATE USER IF NOT EXISTS 'study_pad_app'@'localhost'
+  IDENTIFIED BY '__APP_PASSWORD__';
 ALTER USER 'study_pad_app'@'127.0.0.1'
+  IDENTIFIED BY '__APP_PASSWORD__';
+ALTER USER 'study_pad_app'@'localhost'
   IDENTIFIED BY '__APP_PASSWORD__';
 
 -- 业务库权限：读写 + 迁移所需 DDL。不给全局权限，不给 SUPER / FILE。
 GRANT SELECT, INSERT, UPDATE, DELETE,
       CREATE, ALTER, INDEX, REFERENCES, DROP
   ON study_pad.* TO 'study_pad_app'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE, DELETE,
+      CREATE, ALTER, INDEX, REFERENCES, DROP
+  ON study_pad.* TO 'study_pad_app'@'localhost';
 
 -- e2e 测试库权限（DESIGN.md 第 8 节）：
 -- 测试用随机库 study_test_<16hex>，跑完自行 DROP，不碰 study_pad。
 GRANT SELECT, INSERT, UPDATE, DELETE,
       CREATE, ALTER, INDEX, REFERENCES, DROP, CREATE VIEW, SHOW VIEW
   ON `study\_test\_%`.* TO 'study_pad_app'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE, DELETE,
+      CREATE, ALTER, INDEX, REFERENCES, DROP, CREATE VIEW, SHOW VIEW
+  ON `study\_test\_%`.* TO 'study_pad_app'@'localhost';
 
 FLUSH PRIVILEGES;
 
