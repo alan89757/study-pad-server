@@ -119,14 +119,30 @@ pm2 save
 
 ## 4. zip 兜底（ECS 上没有 git 时）
 
-本机执行（待实现 `scripts/package-deploy.ps1`，仿 `tomato-server/scripts/package-fc.ps1`：只带 `dist`、`node_modules`、`package.json`、`sql`、`scripts`，**不带 `.env`、不带源码、不带上传目录**），然后上传解压：
+本机已实现 `pnpm deploy:package`（即 `scripts/package-deploy.ps1`）：构建后只打包
+`dist`、`sql`、`scripts`、`package.json`、`pnpm-lock.yaml`、`ecosystem.config.cjs`、文档与 `.env.example`，
+输出到 `artifacts/study-pad-deploy-<UTC时间戳>.tar.gz`。
+
+脚本采用**白名单打包**（默认什么都不带），并在出包前自检：包里出现 `.env`、`node_modules`、
+`uploads`、`test` 或任何含真实密钥取值的文件即直接失败退出。该守卫已用注入假密钥的方式验证过会触发。
+
+```powershell
+pnpm build
+pnpm deploy:package
+# 用 Workbench 的文件上传把 tar.gz 传到 /opt
+```
 
 ```bash
 # ECS 上
-tar -xzf study-pad-deploy.tar.gz -C /opt/study-pad-server
-cd /opt/study-pad-server && pnpm install --prod --frozen-lockfile
-pnpm db:migrate && pm2 startOrRestart study-pad-server --update-env
+tar -xzf study-pad-deploy-<时间戳>.tar.gz -C /opt --overwrite
+cd /opt/study-pad-server
+pnpm install --frozen-lockfile
+pnpm db:migrate
+pm2 startOrRestart ecosystem.config.cjs --update-env
 ```
+
+> `ecosystem.config.cjs` 已在仓库里：进程名 `study-pad-server`、fork 单实例、
+> `max_memory_restart: 320M`、日志落在项目内 `logs/`（记得一并 gitignore）。
 
 ---
 

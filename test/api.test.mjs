@@ -651,6 +651,58 @@ test(
       assert.equal(sameId.body.created, true, '相同记录 ID 可由不同账号各自使用');
     });
 
+    // ---------------------------------------------------------------- 并发
+    // 这两个用例直接锁死行锁修复：没有 FOR UPDATE 时，两个并发请求会读到
+    // 同一个 revision，双双通过 If-Match，把彼此的写入静默吞掉。
+
+    await t.test('两个并发 PUT 用同一 ETag：恰好一个成功，另一个 409', async () => {
+      const etag = (await call('GET', '/snapshot', { token })).etag;
+      const results = await Promise.all([
+        call('PUT', '/snapshot', {
+          token,
+          headers: { 'If-Match': etag },
+          body: { ...baseSnap(), startDate: '2026-01-05' },
+        }),
+        call('PUT', '/snapshot', {
+          token,
+          headers: { 'If-Match': etag },
+          body: { ...baseSnap(), startDate: '2026-02-06' },
+        }),
+      ]);
+      const codes = results.map((r) => r.status).sort();
+      assert.deepEqual(codes, [200, 409], `期望一个成功一个冲突，实际 ${codes.join(',')}`);
+      const after = await call('GET', '/snapshot', { token });
+      assert.ok(
+        ['2026-01-05', '2026-02-06'].includes(after.body.startDate),
+        '落库的应是其中一次写入，而不是混合态',
+      );
+    });
+
+    await t.test('并发兑换不会双花（余额只会被扣一次）', async () => {
+      const snap = await call('GET', '/snapshot', { token });
+      const balance = snap.body.points;
+      assert.ok(balance > 0, '本用例需要正余额');
+      const results = await Promise.all(
+        [0, 1, 2].map((i) =>
+          call('POST', '/redemptions', {
+            token,
+            body: {
+              id: 'race-' + i,
+              rewardName: '并发奖励',
+              cost: balance, // 每次都试图花掉全部余额
+              date: '2026-12-26',
+            },
+          }),
+        ),
+      );
+      const ok = results.filter((r) => r.status === 200).length;
+      const conflict = results.filter((r) => r.status === 409).length;
+      assert.equal(ok, 1, `只应有一个兑换成功，实际 ${ok}`);
+      assert.equal(conflict, 2, `其余应因余额不足被拒，实际 ${conflict}`);
+      const after = await call('GET', '/snapshot', { token });
+      assert.equal(after.body.points, 0, '余额应恰好归零，不能为负或残留');
+    });
+
     // ---------------------------------------------------------------- 重启持久化
 
     await t.test('进程重启后数据仍在', async () => {

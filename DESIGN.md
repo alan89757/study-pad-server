@@ -151,6 +151,10 @@ GET    /api/stats?days=7                    服务端派生：正确率、学习
 
 `/api/stats` 输出的字段名与前端 `Stats` / `Badge[]` 接口**保持一致**，ParentScreen 只做渲染，不再自己算。
 
+> **刻意的不对称**：`GET /snapshot` 会附带 `sessions` 与 `errors`（换设备恢复需要一次性拉全），
+> 但 `PUT /snapshot` 拒收这两个字段（它们只能走各自接口以保证幂等）。
+> 因此客户端**不能**把 GET 的返回原样 PUT 回去——前端的 `snapshotPayload()` 只挑选允许的四项。
+
 ---
 
 ## 5. 前端（`study-pad`）接线方案
@@ -219,6 +223,8 @@ TOTAL_PHOTO_BYTES=1610612736
 
 - 单元测试：zod schema 边界（枚举、日期格式、`taskKey` 长度）、`ref_id` 生成规则、stats 每条派生规则的 SQL 断言。
 - E2E：**随机临时库 `study_test_<16hex>`**，跑完 DROP，绝不碰 `study_pad`。覆盖：快照往返、并发 `If-Match` 冲突返回 409 且原数据不变、校验失败不写入、sessions 重复 id 幂等、**同一 `ref_id` 重复上行不重复加分**、错题删除的磁盘文件级联、`X-API-Key` 缺失 401、重启后数据持久。
+- **并发回归**：两个请求持同一 ETag 并发 PUT，必须恰好一个 200 一个 409（`lockState` 的 `FOR UPDATE` 行锁保证）；三个并发兑换全额余额，必须只有一个成功、其余 409，最终余额恰好归零且不为负。
+- 载荷回归测试还锁住了两个曾写错过的坑：`points` 等账本字段出现在快照载荷必须 400；错题创建载荷带 `id/cause/createdAt` 不能被 `strict()` 误判为未知键。
 - 迁移器专项：重复执行不报错、改动已应用的 SQL 文件被校验和拦住。
 
 ---

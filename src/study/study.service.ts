@@ -67,7 +67,7 @@ async function recomputePoints(conn: Conn, userId: number): Promise<number> {
   return total;
 }
 
-/** 确保状态行存在，并返回当前 revision。 */
+/** 确保状态行存在并返回当前值（只读路径用，不加锁）。 */
 async function ensureState(conn: Conn, userId: number): Promise<StateRow> {
   await conn.execute(
     `INSERT INTO study_state (user_id, revision, points, settings)
@@ -77,6 +77,25 @@ async function ensureState(conn: Conn, userId: number): Promise<StateRow> {
   );
   const [rows] = await conn.execute<StateRow[]>(
     'SELECT revision, points, start_date, settings FROM study_state WHERE user_id = ?',
+    [userId],
+  );
+  return rows[0];
+}
+
+/**
+ * 写路径专用：在同一事务里对该行加排他锁再读。
+ * 没有它，两个并发 PUT /snapshot 会读到同一个 revision、双双通过 If-Match，
+ * 然后各自"读-改-写"把彼此的更新吞掉；redeem 的余额检查也会双花。
+ */
+async function lockState(conn: Conn, userId: number): Promise<StateRow> {
+  await conn.execute(
+    `INSERT INTO study_state (user_id, revision, points, settings)
+     VALUES (?, 0, 0, JSON_OBJECT('autoCollectErrors', TRUE, 'ttsSlow', FALSE))
+     ON DUPLICATE KEY UPDATE user_id = user_id`,
+    [userId],
+  );
+  const [rows] = await conn.execute<StateRow[]>(
+    'SELECT revision, points, start_date, settings FROM study_state WHERE user_id = ? FOR UPDATE',
     [userId],
   );
   return rows[0];
@@ -243,7 +262,7 @@ export class StudyService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const state = await ensureState(conn, userId);
+      const state = await lockState(conn, userId);
       if (ifMatch.replace(/^"|"$/g, '') !== String(state.revision)) {
         await conn.rollback();
         throw new ConflictException('快照版本已过期，请重新读取后合并');
@@ -333,7 +352,7 @@ export class StudyService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      await ensureState(conn, userId);
+      await lockState(conn, userId);
       const [inserted] = await conn.execute<ResultSetHeader>(
         'INSERT IGNORE INTO study_bonus_days (user_id, date) VALUES (?, ?)',
         [userId, date],
@@ -366,7 +385,7 @@ export class StudyService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      await ensureState(conn, userId);
+      await lockState(conn, userId);
       let inserted = 0;
       for (const item of sessions) {
         const [result] = await conn.execute<ResultSetHeader>(
@@ -410,7 +429,8 @@ export class StudyService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const state = await ensureState(conn, userId);
+      // 行锁后再读余额，否则两个并发兑换可以双双通过余额检查。
+      const state = await lockState(conn, userId);
       const [existing] = await conn.execute<
         (RowDataPacket & { id: string })[]
       >('SELECT id FROM study_redemptions WHERE user_id = ? AND id = ?', [
@@ -456,16 +476,16 @@ export class StudyService {
   }
 
   private async touchRevision(conn: Conn, userId: number): Promise<number> {
+    // 原子自增，不做"读-改-写"：行可能只被部分路径锁住，交给 InnoDB 保证不丢增量。
+    await conn.execute(
+      'UPDATE study_state SET revision = revision + 1 WHERE user_id = ?',
+      [userId],
+    );
     const [rows] = await conn.execute<(RowDataPacket & { revision: string })[]>(
       'SELECT revision FROM study_state WHERE user_id = ?',
       [userId],
     );
-    const next = Number(rows[0]?.revision ?? 0) + 1;
-    await conn.execute(
-      'UPDATE study_state SET revision = ? WHERE user_id = ?',
-      [next, userId],
-    );
-    return next;
+    return Number(rows[0]?.revision ?? 0);
   }
 
   // ---------------------------------------------------------------- 统计
