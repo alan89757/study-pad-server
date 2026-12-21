@@ -8,6 +8,7 @@ import { mkdir, writeFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { config } from '../config.js';
+import { signFileAccess } from '../common/tokens.js';
 import { DatabaseService } from '../database/database.service.js';
 import {
   MASTER_STREAK,
@@ -114,6 +115,23 @@ function jpegSize(buffer: Buffer): { width?: number; height?: number } {
 @Injectable()
 export class ErrorsService {
   constructor(private readonly db: DatabaseService) {}
+
+  /** 供客户端交给 <Image> 使用：返回带签名的相对路径。 */
+  async signedPhotoPath(userId: number, errorId: number | string) {
+    const [rows] = await this.db.pool.execute<
+      (RowDataPacket & { file_id: number | null })[]
+    >('SELECT file_id FROM study_errors WHERE user_id = ? AND id = ?', [
+      userId,
+      String(errorId),
+    ]);
+    if (rows.length === 0) throw new NotFoundException('错题不存在');
+    const fileId = rows[0].file_id;
+    if (fileId === null) return null;
+    const signed = signFileAccess(Number(fileId), config.FILE_URL_TTL_SECONDS);
+    return signed
+      ? `/files/${fileId}?exp=${signed.exp}&sig=${signed.sig}`
+      : `/files/${fileId}`;
+  }
 
   private mapRow(row: ErrorRow) {
     return {
@@ -585,20 +603,18 @@ export class ErrorsService {
     }
   }
 
-  /** 供鉴权下载路由使用：只允许取该用户自己的文件。 */
-  async resolveForRead(userId: number, fileId: number) {
+  /** 所有权由调用方先行校验（会话归属或签名限定），这里只按 id 取字节。 */
+  async resolveForRead(fileId: number) {
     const [rows] = await this.db.pool.execute<
       (RowDataPacket & {
         id: number;
         stored_name: string;
         mime: string;
-        bytes: number;
         sha256: string;
       })[]
-    >(
-      'SELECT id, stored_name, mime, bytes, sha256 FROM study_files WHERE id = ? AND user_id = ?',
-      [fileId, userId],
-    );
+    >('SELECT id, stored_name, mime, sha256 FROM study_files WHERE id = ?', [
+      fileId,
+    ]);
     const row = rows[0];
     if (!row) throw new NotFoundException('文件不存在');
     const absolute = this.absolutePath(row.stored_name);
@@ -608,6 +624,17 @@ export class ErrorsService {
     } catch {
       throw new NotFoundException('文件已不在磁盘上');
     }
+  }
+
+  /** 该文件是否属于这个用户（会话路径的所有权校验）。 */
+  async belongsTo(userId: number, fileId: number) {
+    const [rows] = await this.db.pool.execute<
+      (RowDataPacket & { id: number })[]
+    >('SELECT id FROM study_files WHERE id = ? AND user_id = ?', [
+      fileId,
+      userId,
+    ]);
+    return rows.length > 0;
   }
 
   private absolutePath(storedName: string): string {

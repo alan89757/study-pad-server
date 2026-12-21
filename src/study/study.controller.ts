@@ -10,7 +10,6 @@ import {
   Put,
   Query,
   Req,
-  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -23,8 +22,7 @@ import {
   ApiParam,
   ApiTags,
 } from '@nestjs/swagger';
-import { createReadStream } from 'node:fs';
-import type { Request, Response } from 'express';
+import type { Request } from 'express';
 import { currentUserId, SessionGuard, Versioned } from '../common/http.js';
 import { validate, validateSnapshot } from '../common/validate.js';
 import { config } from '../config.js';
@@ -200,23 +198,15 @@ export class StudyController {
     return this.errors.savePhoto(userId, id, file.buffer);
   }
 
-  @Get('files/:id')
+  @Get('errors/:id/photo-url')
   @ApiOperation({
-    summary: '鉴权下载照片；URL 不含可猜测信息，且不占用公开静态目录',
+    summary:
+      '换取照片的短期签名链接（RN 的 <Image> 带不了请求头，故由服务端签发）',
   })
-  async file(@Req() request: Request, @Param('id') id: string, @Res() res: Response) {
+  async photoUrl(@Req() request: Request, @Param('id') id: string) {
     const userId = currentUserId(request);
-    const numeric = Number(id);
-    if (!Number.isInteger(numeric) || numeric <= 0) {
-      res.status(404).json({ message: '文件不存在', statusCode: 404 });
-      return;
-    }
-    const info = await this.errors.resolveForRead(userId, numeric);
-    res.setHeader('Content-Type', info.mime);
-    res.setHeader('Content-Length', String(info.bytes));
-    res.setHeader('Cache-Control', 'private, max-age=86400');
-    res.setHeader('ETag', `"${info.sha256.slice(0, 32)}"`);
-    createReadStream(info.path).pipe(res);
+    const path = await this.errors.signedPhotoPath(userId, id);
+    return { url: path };
   }
 
   // ------------------------------------------------------------ 统计

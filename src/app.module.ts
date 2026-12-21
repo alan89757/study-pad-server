@@ -6,11 +6,12 @@ import { AuthService } from './auth/auth.service.js';
 import { ApiKeyGuard } from './common/http.js';
 import { DatabaseService } from './database/database.service.js';
 import { ErrorsService } from './study/errors.service.js';
+import { FilesController } from './study/files.controller.js';
 import { StudyController } from './study/study.controller.js';
 import { StudyService } from './study/study.service.js';
 
 @Module({
-  controllers: [AppController, AuthController, StudyController],
+  controllers: [AppController, AuthController, StudyController, FilesController],
   providers: [
     DatabaseService,
     AuthService,

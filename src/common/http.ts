@@ -16,7 +16,7 @@ import type { Request, Response } from 'express';
 import { map } from 'rxjs';
 import { config } from '../config.js';
 import { DatabaseService } from '../database/database.service.js';
-import { BEARER_TOKEN, tokenDigest } from './tokens.js';
+import { BEARER_TOKEN, tokenDigest, verifyFileAccess } from './tokens.js';
 
 /** 返回值包一层，让拦截器能同时写出 ETag 与数据作用域头。 */
 export class Versioned<T> {
@@ -50,11 +50,23 @@ export class RevisionInterceptor implements NestInterceptor {
  * 第一层：全局共享密钥。用来挡住公网扫描器，
  * 它不是多用户安全边界（密钥会进 APK），真正的隔离靠 user_id + 会话。
  */
+/** 照片下载路由：允许仅凭服务端签发的 exp/sig 通过，不带任何请求头。 */
+const FILE_ROUTE = /^\/api\/files\/(\d+)\/?$/;
+
 @Injectable()
 export class ApiKeyGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
-    if (!config.API_KEY) return true;
     const request = context.switchToHttp().getRequest<Request>();
+
+    // RN 的 <Image> 既带不了 Authorization，也带不了 X-API-Key。
+    // 因此带有效签名的照片请求可以完全免头：签名由 API_KEY 用 HMAC 签发，
+    // 已限定到具体 fileId 且带过期时间，密钥本身不出现在 URL 里。
+    const match = FILE_ROUTE.exec(request.path ?? '');
+    if (match && verifyFileAccess(Number(match[1]), request.query.exp as string | undefined, request.query.sig as string | undefined)) {
+      return true;
+    }
+
+    if (!config.API_KEY) return true;
     const provided = request.header('x-api-key') ?? '';
     const expected = Buffer.from(config.API_KEY);
     const received = Buffer.from(provided);

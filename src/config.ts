@@ -40,6 +40,8 @@ const schema = z
       .min(megabyte)
       .default(1536 * megabyte),
     MAX_PHOTO_COUNT: z.coerce.number().int().min(1).default(200),
+    // 照片签名链接有效期（给 <Image> 用）。默认 6 小时。
+    FILE_URL_TTL_SECONDS: z.coerce.number().int().min(60).default(21600),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV !== 'production') return;

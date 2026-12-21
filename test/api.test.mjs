@@ -508,6 +508,25 @@ test(
       assert.equal(mine.status, 200);
       assert.equal(mine.headers.get('content-type'), 'image/png');
       assert.deepEqual(Buffer.from(await mine.arrayBuffer()), PNG_1PX);
+
+      // 关键场景：RN 的 <Image> 带不了任何请求头。
+      // 换成签名链接后，必须能在零请求头的情况下取到图。
+      const signed = await call('GET', '/errors/p:1700000000000/photo-url', {
+        token,
+      });
+      assert.equal(signed.status, 200, JSON.stringify(signed.body));
+      assert.match(signed.body.url, /^\/files\/\d+\?exp=\d+&sig=[a-f0-9]{64}$/);
+      const bare = await fetch(url + signed.body.url);
+      assert.equal(bare.status, 200, '签名链接应无需任何请求头即可取图');
+      assert.deepEqual(Buffer.from(await bare.arrayBuffer()), PNG_1PX);
+      assert.ok(!signed.body.url.includes(apiKey), 'URL 里不应出现 API_KEY');
+
+      const tampered = signed.body.url.replace(/sig=[a-f0-9]{2}/, 'sig=00');
+      assert.equal((await fetch(url + tampered)).status, 401, '改签名必须拒绝');
+      const reused = signed.body.url.replace(/files\/(\d+)/, 'files/999999');
+      assert.equal((await fetch(url + reused)).status, 401, '签名不可挪用到别的文件');
+      const expired = signed.body.url.replace(/exp=\d+/, 'exp=1000000000');
+      assert.equal((await fetch(url + expired)).status, 401, '过期必须拒绝');
     });
 
     async function upload(errorId, buffer, filename, type, asToken = token) {
