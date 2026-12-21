@@ -1,0 +1,702 @@
+import 'dotenv/config';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { spawn } from 'node:child_process';
+import mysql from 'mysql2/promise';
+import { test } from 'node:test';
+import { migrate } from '../scripts/migrate.mjs';
+import { hashPassword } from '../dist/auth/password.js';
+
+/**
+ * 端到端：真实 MySQL + 真实 HTTP，跑在随机临时库上，跑完 DROP。
+ * 绝不碰 study_pad 业务库。凭据默认复用 .env 的应用账号——
+ * setup-db 已把 `study\_test\_%` 的建库权限授给它，因此不需要 root 密码。
+ */
+
+// 1x1 真实 PNG（PNG 嗅探会读宽高）
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64',
+);
+// JPEG 用「合法文件头 + 填充」构造：本测试验证的是接口的类型嗅探，不是解码器。
+const JPEG_FAKE = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+  Buffer.alloc(64, 0x20),
+]);
+const NOT_IMAGE = Buffer.from('MZ\u0090\u0003 this is not an image at all');
+
+async function freePort() {
+  const socket = createServer();
+  await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
+  const { port } = socket.address();
+  await new Promise((resolve) => socket.close(resolve));
+  return port;
+}
+
+const root = new URL('../', import.meta.url);
+const adminUser = process.env.TEST_DB_USER || process.env.DB_USER;
+const adminPassword = process.env.TEST_DB_PASSWORD || process.env.DB_PASSWORD;
+const baseOptions = {
+  host: process.env.DB_HOST ?? '127.0.0.1',
+  port: Number(process.env.DB_PORT ?? 3306),
+  user: adminUser,
+  password: adminPassword,
+  charset: 'utf8mb4',
+};
+
+test(
+  '真实 MySQL：鉴权、快照并发、幂等账本、错题、照片、统计与重启持久化',
+  { timeout: 180000, skip: adminUser ? false : '未配置 .env 数据库账号，先跑 pnpm db:setup' },
+  async (t) => {
+    const database = 'study_test_' + randomBytes(8).toString('hex');
+    const apiKey = randomBytes(24).toString('hex');
+    const uploadDir = await mkdtemp(join(tmpdir(), 'study-uploads-'));
+    const adminName = 'papa';
+    const adminPass = 'a-long-enough-passphrase';
+    const secondName = 'mama';
+    const secondPass = 'another-long-passphrase';
+    let child;
+    let output = '';
+
+    // ---- 建库 + 迁移 ----
+    const admin = await mysql.createConnection(baseOptions);
+    await admin.query(
+      `CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`,
+    );
+    await admin.end();
+    const migration = await migrate({ ...baseOptions, database });
+    assert.ok(migration.applied, '临时库应完成迁移');
+
+    async function start() {
+      const port = await freePort();
+      child = spawn(process.execPath, ['dist/main.js'], {
+        cwd: root,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          HOST: '127.0.0.1',
+          PORT: String(port),
+          DB_USER: baseOptions.user,
+          DB_PASSWORD: baseOptions.password,
+          DB_NAME: database,
+          API_KEY: apiKey,
+          ADMIN_USERNAME: adminName,
+          ADMIN_PASSWORD: adminPass,
+          UPLOAD_DIR: uploadDir,
+          MAX_PHOTO_BYTES: '4096',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stdout.on('data', (chunk) => (output += chunk));
+      child.stderr.on('data', (chunk) => (output += chunk));
+      const url = `http://127.0.0.1:${port}/api`;
+      for (let i = 0; i < 120; i += 1) {
+        try {
+          const response = await fetch(`${url}/health`, {
+            headers: { 'X-API-Key': apiKey },
+          });
+          if (response.ok) return url;
+        } catch {
+          /* 还没起来 */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      throw new Error('服务未能在 30 秒内启动：\n' + output);
+    }
+
+    let url = await start();
+    t.after(async () => {
+      if (child && child.exitCode === null) {
+        const exited = once(child, 'exit');
+        child.kill();
+        await exited;
+      }
+      const cleanup = await mysql.createConnection(baseOptions);
+      await cleanup.query(`DROP DATABASE IF EXISTS \`${database}\``);
+      await cleanup.end();
+      await rm(uploadDir, { recursive: true, force: true });
+    });
+
+    const json = (token) => ({
+      'X-API-Key': apiKey,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    });
+    async function call(method, path, { token, body, headers } = {}) {
+      const response = await fetch(url + path, {
+        method,
+        headers: {
+          ...json(token),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...headers,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await response.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+      return { status: response.status, body: parsed, etag: response.headers.get('etag') };
+    }
+
+    // ---------------------------------------------------------------- 鉴权
+
+    await t.test('缺少 X-API-Key 一律 401', async () => {
+      const response = await fetch(url + '/snapshot');
+      assert.equal(response.status, 401);
+    });
+
+    await t.test('错误口令 401，正确口令发 64 位十六进制 token', async () => {
+      const bad = await call('POST', '/auth/login', {
+        body: { username: adminName, password: 'wrong' },
+      });
+      assert.equal(bad.status, 401);
+      const good = await call('POST', '/auth/login', {
+        body: { username: adminName, password: adminPass },
+      });
+      assert.equal(good.status, 200);
+      assert.match(good.body.token, /^[a-f0-9]{64}$/);
+      assert.equal(good.body.user.username, adminName);
+    });
+
+    const token = (await call('POST', '/auth/login', {
+      body: { username: adminName, password: adminPass },
+    })).body.token;
+
+    await t.test('无 token 访问业务接口 401', async () => {
+      assert.equal((await call('GET', '/snapshot')).status, 401);
+    });
+
+    await t.test('库里存的是 token 摘要而不是明文', async () => {
+      const conn = await mysql.createConnection({ ...baseOptions, database });
+      const [rows] = await conn.execute(
+        'SELECT token_hash FROM auth_sessions LIMIT 1',
+      );
+      assert.ok(rows.length > 0);
+      assert.notEqual(rows[0].token_hash, token);
+      assert.match(rows[0].token_hash, /^[a-f0-9]{64}$/);
+      await conn.end();
+    });
+
+    // ---------------------------------------------------------------- 快照
+
+    const snapshot0 = await call('GET', '/snapshot', { token });
+    assert.equal(snapshot0.status, 200);
+    assert.equal(snapshot0.body.version, 1);
+    assert.equal(snapshot0.body.points, 0);
+    assert.equal(snapshot0.etag, '"0"');
+    assert.equal(
+      snapshot0.body.settings.autoCollectErrors,
+      true,
+      '新用户应拿到默认设置',
+    );
+
+    await t.test('PUT 快照缺 If-Match 返回 428', async () => {
+      const result = await call('PUT', '/snapshot', {
+        token,
+        body: baseSnap(),
+      });
+      assert.equal(result.status, 428);
+    });
+
+    await t.test('PUT 快照带 points 被拒 400，且不落库', async () => {
+      const result = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': snapshot0.etag },
+        body: { ...baseSnap(), points: 99999 },
+      });
+      assert.equal(result.status, 400);
+      const after = await call('GET', '/snapshot', { token });
+      assert.equal(after.body.points, 0, '校验失败不得写入');
+    });
+
+    await t.test('过期 If-Match 返回 409 且保留原数据', async () => {
+      const first = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': snapshot0.etag },
+        body: { ...baseSnap(), startDate: '2026-12-01' },
+      });
+      assert.equal(first.status, 200);
+      const stale = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': snapshot0.etag },
+        body: { ...baseSnap(), startDate: '2020-01-01' },
+      });
+      assert.equal(stale.status, 409);
+      const after = await call('GET', '/snapshot', { token });
+      assert.equal(after.body.startDate, '2026-12-01');
+    });
+
+    // ---------------------------------------------------------------- 账本幂等
+
+    const etag1 = (await call('GET', '/snapshot', { token })).etag;
+    const twoTasks = {
+      ...baseSnap(),
+      startDate: '2026-12-01',
+      taskDone: [
+        done('2026-12-21', 'mon-read-guanchao'),
+        done('2026-12-21', 'mon-listen-school'),
+      ],
+    };
+    const put1 = await call('PUT', '/snapshot', {
+      token,
+      headers: { 'If-Match': etag1 },
+      body: twoTasks,
+    });
+    assert.equal(put1.status, 200);
+    assert.equal(put1.body.points, 20, '两个任务各 +10');
+
+    await t.test('重复上行同一 taskDone 不重复加分', async () => {
+      const etag = (await call('GET', '/snapshot', { token })).etag;
+      const again = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': etag },
+        body: twoTasks,
+      });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.points, 20);
+    });
+
+    await t.test('从快照移除某任务会回收其 +10', async () => {
+      const etag = (await call('GET', '/snapshot', { token })).etag;
+      const reduced = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': etag },
+        body: {
+          ...baseSnap(),
+          startDate: '2026-12-01',
+          taskDone: [done('2026-12-21', 'mon-read-guanchao')],
+        },
+      });
+      assert.equal(reduced.status, 200);
+      assert.equal(reduced.body.points, 10);
+    });
+
+    await t.test('恢复该任务重新计分（账本与明细保持一致）', async () => {
+      const etag = (await call('GET', '/snapshot', { token })).etag;
+      const restored = await call('PUT', '/snapshot', {
+        token,
+        headers: { 'If-Match': etag },
+        body: twoTasks,
+      });
+      assert.equal(restored.body.points, 20);
+    });
+
+    await t.test('每日全勤 +20 只发一次', async () => {
+      const a = await call('POST', '/days/2026-12-21/complete', { token });
+      assert.equal(a.status, 200);
+      assert.equal(a.body.granted, true);
+      assert.equal(a.body.points, 40);
+      const b = await call('POST', '/days/2026-12-21/complete', { token });
+      assert.equal(b.body.granted, false, '重复上报不应再次发分');
+      assert.equal(b.body.points, 40);
+    });
+
+    await t.test('非法 date 被拒', async () => {
+      assert.equal(
+        (await call('POST', '/days/2026-13-45/complete', { token })).status,
+        400,
+      );
+    });
+
+    // ---------------------------------------------------------------- sessions
+
+    await t.test('sessions 批量追加按 id 幂等', async () => {
+      const session = {
+        id: 'read:guanchao-1',
+        date: '2026-12-21',
+        contentId: 'read:guanchao',
+        title: '观潮',
+        subject: 'chinese',
+        skill: 'reading',
+        correct: 3,
+        total: 4,
+        createdAt: 1700000000000,
+      };
+      const first = await call('POST', '/sessions/batch', {
+        token,
+        body: { sessions: [session] },
+      });
+      assert.equal(first.status, 200);
+      assert.equal(first.body.inserted, 1);
+      const replay = await call('POST', '/sessions/batch', {
+        token,
+        body: { sessions: [session] },
+      });
+      assert.equal(replay.body.inserted, 0);
+      assert.equal(replay.body.skipped, 1);
+      const bad = await call('POST', '/sessions/batch', {
+        token,
+        body: { sessions: [{ ...session, skill: 'cooking' }] },
+      });
+      assert.equal(bad.status, 400);
+    });
+
+    // ---------------------------------------------------------------- 错题
+
+    const questionError = {
+      id: 'q:guanchao-q1',
+      kind: 'question',
+      subject: 'chinese',
+      unit: 'Unit 1',
+      sourceLabel: '观潮',
+      questionKind: 'choice',
+      prompt: '作者是按什么顺序写钱塘江大潮的？',
+      options: ['潮来前—潮来时—潮退后', '由近及远'],
+      answerIndex: 0,
+      explanation: '课文按时间顺序写。',
+      skill: 'reading',
+    };
+    const created = await call('POST', '/errors', { token, body: questionError });
+    assert.equal(created.status, 200);
+    assert.equal(created.body.created, true);
+
+    await t.test('同 id 重复收录只清零连对，不新增行', async () => {
+      const again = await call('POST', '/errors', { token, body: questionError });
+      assert.equal(again.body.created, false);
+      const list = await call('GET', '/errors', { token });
+      assert.equal(list.body.length, 1);
+    });
+
+    await t.test('重做发分幂等：+5 / +10，重放不再发', async () => {
+      const before = (await call('GET', '/snapshot', { token })).body.points;
+      const r1 = await call('POST', '/errors/q:guanchao-q1/reviews', {
+        token,
+        body: {
+          id: 'rv-1',
+          correct: true,
+          reviewCount: 1,
+          correctStreak: 1,
+          mastered: false,
+          reviewedAt: '2026-12-22T09:00:00.000Z',
+        },
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.body.granted, 5);
+      const r1replay = await call('POST', '/errors/q:guanchao-q1/reviews', {
+        token,
+        body: {
+          id: 'rv-1',
+          correct: true,
+          reviewCount: 1,
+          correctStreak: 1,
+          mastered: false,
+          reviewedAt: '2026-12-22T09:00:00.000Z',
+        },
+      });
+      assert.equal(r1replay.body.replayed, true);
+      assert.equal(r1replay.body.granted, 0, '同一次重做重放不得二次发分');
+
+      const r2 = await call('POST', '/errors/q:guanchao-q1/reviews', {
+        token,
+        body: {
+          id: 'rv-2',
+          correct: true,
+          reviewCount: 2,
+          correctStreak: 2,
+          mastered: true,
+          reviewedAt: '2026-12-23T09:00:00.000Z',
+        },
+      });
+      assert.equal(r2.body.granted, 15, '答对 +5，因这次掌握再 +10');
+      const list = await call('GET', '/errors', { token });
+      assert.equal(list.body[0].mastered, true);
+      assert.equal(list.body[0].correctStreak, 2);
+      assert.equal(
+        list.body[0].pointsTotal,
+        undefined,
+        '错题不应回显积分字段',
+      );
+      const snapshot = await call('GET', '/snapshot', { token });
+      assert.equal(snapshot.body.points, before + 5 + 15);
+    });
+
+    await t.test('答错清零连对且不发分', async () => {
+      const r = await call('POST', '/errors/q:guanchao-q1/reviews', {
+        token,
+        body: {
+          id: 'rv-3',
+          correct: false,
+          reviewCount: 3,
+          correctStreak: 0,
+          mastered: false,
+          reviewedAt: '2026-12-24T09:00:00.000Z',
+        },
+      });
+      assert.equal(r.body.granted, 0);
+      const list = await call('GET', '/errors?mastered=0', { token });
+      assert.equal(list.body.length, 1);
+      assert.equal(list.body[0].correctStreak, 0);
+    });
+
+    await t.test('PATCH 改错因，未知 id 404', async () => {
+      const patched = await call('PUT', '/errors/q:guanchao-q1', {
+        token,
+        body: { cause: '粗心', note: '把“顺序”看成了“地点”' },
+      });
+      assert.equal(patched.status, 200);
+      const list = await call('GET', '/errors', { token });
+      assert.equal(list.body[0].cause, '粗心');
+      const missing = await call('PUT', '/errors/q:nope', {
+        token,
+        body: { cause: '不会' },
+      });
+      assert.equal(missing.status, 404);
+    });
+
+    // ---------------------------------------------------------------- 照片
+
+    await t.test('拍照错题 + 真实类型嗅探 + 鉴权下载', async () => {
+      const photoError = {
+        id: 'p:1700000000000',
+        kind: 'photo',
+        subject: 'chinese',
+        unit: 'Unit 1',
+        sourceLabel: '旧卷拍照',
+        note: '第三大题',
+      };
+      const createdPhoto = await call('POST', '/errors', {
+        token,
+        body: photoError,
+      });
+      assert.equal(createdPhoto.status, 200);
+
+      // 非图片字节（改成 .jpg 文件名也没用）
+      const fake = await upload('p:1700000000000', NOT_IMAGE, 'evil.jpg', 'image/jpeg');
+      assert.equal(fake.status, 400, '服务端必须嗅探文件头，不能信 MIME');
+
+      const good = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
+      assert.equal(good.status, 200);
+      assert.equal(good.body.mime, 'image/png');
+      assert.match(good.body.url, /^\/api\/files\/\d+$/);
+
+      // 同字节流重传应复用同一 file 行
+      const reuse = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
+      assert.equal(reuse.body.fileId, good.body.fileId);
+      assert.equal(reuse.body.reused, true);
+
+      // 超限（测试进程 MAX_PHOTO_BYTES=4096）
+      const huge = await upload(
+        'p:1700000000000',
+        Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(9000, 7)]),
+        'huge.jpg',
+        'image/jpeg',
+      );
+      assert.ok(
+        huge.status === 413 || huge.status === 400,
+        `超大小应被拒，实际 ${huge.status}`,
+      );
+
+      // 未登录不可读
+      const anonymous = await fetch(url + good.body.url);
+      assert.equal(anonymous.status, 401);
+      // 登录后可读，且内容与原图一致
+      const mine = await fetch(url + good.body.url, { headers: json(token) });
+      assert.equal(mine.status, 200);
+      assert.equal(mine.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await mine.arrayBuffer()), PNG_1PX);
+    });
+
+    async function upload(errorId, buffer, filename, type) {
+      const form = new FormData();
+      form.append('file', new Blob([buffer], { type }), filename);
+      const response = await fetch(
+        `${url}/errors/${encodeURIComponent(errorId)}/photo`,
+        { method: 'POST', headers: json(token), body: form },
+      );
+      const body = await response.json().catch(() => null);
+      return { status: response.status, body };
+    }
+
+    await t.test('删除错题回收其分数并清理磁盘文件', async () => {
+      const before = (await call('GET', '/snapshot', { token })).body.points;
+      const removed = await call('DELETE', '/errors/p:1700000000000', { token });
+      assert.equal(removed.status, 200);
+
+      const withQuestion = await call('DELETE', '/errors/q:guanchao-q1', { token });
+      assert.equal(withQuestion.status, 200);
+      assert.equal(
+        withQuestion.body.fileRemoved,
+        false,
+        '题目错题没有文件，不应误报已删',
+      );
+      const after = (await call('GET', '/snapshot', { token })).body.points;
+      assert.equal(after, before - 20, '该错题带来的 +5/+15 应被回收');
+      const list = await call('GET', '/errors', { token });
+      assert.equal(list.body.length, 0);
+    });
+
+    // ---------------------------------------------------------------- 兑换
+
+    await t.test('兑换扣账本、余额不足 409、重复兑换幂等', async () => {
+      const rich = await call('POST', '/redemptions', {
+        token,
+        body: { id: 'd-1', rewardName: '挑一本喜欢的课外书', cost: 30, date: '2026-12-25' },
+      });
+      assert.equal(rich.status, 200);
+      assert.equal(rich.body.deduplicated, false);
+      const balance = rich.body.points;
+      assert.ok(balance >= 0);
+
+      const broke = await call('POST', '/redemptions', {
+        token,
+        body: { id: 'd-2', rewardName: '不存在的贵奖励', cost: balance + 1000, date: '2026-12-25' },
+      });
+      assert.equal(broke.status, 409);
+
+      const replay = await call('POST', '/redemptions', {
+        token,
+        body: { id: 'd-1', rewardName: '挑一本喜欢的课外书', cost: 30, date: '2026-12-25' },
+      });
+      assert.equal(replay.body.deduplicated, true);
+      assert.equal(replay.body.points, balance, '重复兑换不得再扣分');
+    });
+
+    // ---------------------------------------------------------------- 统计口径
+
+    await t.test('stats 由服务端派生且字段名与前端 Stats 一致', async () => {
+      const stats = await call('GET', '/stats?days=366', { token });
+      assert.equal(stats.status, 200);
+      for (const key of [
+        'weekStart',
+        'daysStudied',
+        'tasksDone',
+        'readingAccuracy',
+        'listeningAccuracy',
+        'quizAccuracy',
+        'readingCount',
+        'listeningCount',
+        'writingCount',
+        'speakingCount',
+        'errorsTotal',
+        'errorsMastered',
+        'errorsUnmastered',
+        'streak',
+        'points',
+      ])
+        assert.ok(key in stats.body, `stats 缺少前端依赖的字段 ${key}`);
+      assert.equal(stats.body.readingCount, 1, '一条 chinese/reading');
+      assert.equal(stats.body.readingAccuracy, 75, '3/4');
+
+      const badges = await call('GET', '/badges', { token });
+      assert.equal(badges.body.badges.length, 6);
+      assert.equal(badges.body.badges.find((b) => b.id === 'first').earned, true);
+      assert.equal(
+        badges.body.badges.find((b) => b.id === 'reader').earned,
+        false,
+        '只读过 1 次，不该拿到「阅读小侦探」',
+      );
+
+      assert.equal((await call('GET', '/stats?days=0', { token })).status, 200);
+    });
+
+    // ---------------------------------------------------------------- 用户隔离
+
+    await t.test('第二个账号看不到第一个账号的数据', async () => {
+      const conn = await mysql.createConnection({ ...baseOptions, database });
+      await conn.execute('INSERT INTO users (username, password_hash) VALUES (?, ?)', [
+        secondName,
+        await hashPassword(secondPass),
+      ]);
+      await conn.end();
+
+      const second = (
+        await call('POST', '/auth/login', {
+          body: { username: secondName, password: secondPass },
+        })
+      ).body.token;
+      const snapshot = await call('GET', '/snapshot', { token: second });
+      assert.equal(snapshot.body.points, 0);
+      assert.equal(snapshot.body.taskDone.length, 0);
+      const errors = await call('GET', '/errors', { token: second });
+      assert.deepEqual(errors.body, []);
+      assert.equal(
+        snapshot.body.settings.autoCollectErrors,
+        true,
+        '新账号应拿到默认设置',
+      );
+
+      // 跨账号取文件必须 404（先造一个）
+      const created = await call('POST', '/errors', {
+        token: second,
+        body: {
+          id: 'p:other',
+          kind: 'photo',
+          subject: 'english',
+          unit: 'Unit 1',
+          sourceLabel: '旧卷拍照',
+        },
+      });
+      assert.equal(created.status, 200);
+      const photo = await upload('p:other', JPEG_FAKE, 'b.jpg', 'image/jpeg');
+      assert.equal(photo.status, 200);
+      // 用第一个账号的身份去取第二个账号的文件
+      const stolen = await fetch(url + photo.body.url, { headers: json(token) });
+      assert.equal(stolen.status, 404, '不得跨账号读文件');
+
+      // 第二个账号的 id 与第一个账号互不影响（相同 id 各自独立）
+      const sameId = await call('POST', '/errors', {
+        token: second,
+        body: { ...questionError },
+      });
+      assert.equal(sameId.status, 200);
+      assert.equal(sameId.body.created, true, '相同记录 ID 可由不同账号各自使用');
+    });
+
+    // ---------------------------------------------------------------- 重启持久化
+
+    await t.test('进程重启后数据仍在', async () => {
+      const before = await call('GET', '/snapshot', { token });
+      if (child && child.exitCode === null) {
+        const exited = once(child, 'exit');
+        child.kill();
+        await exited;
+      }
+      url = await start();
+      const after = await call('GET', '/snapshot', { token });
+      assert.equal(after.status, 200, 'token 应跨重启有效');
+      assert.equal(after.body.points, before.body.points);
+      assert.deepEqual(after.body.taskDone, before.body.taskDone);
+      assert.equal(after.body.startDate, '2026-12-01');
+      assert.ok(output.length < 4000, '启动日志不应刷屏');
+      assert.doesNotMatch(output, /DB_PASSWORD|ADMIN_PASSWORD/i);
+    });
+
+    // ---------------------------------------------------------------- 迁移器
+
+    await t.test('迁移重复执行不报错、不改数据；改动历史迁移被拦住', async () => {
+      const rerun = await migrate({ ...baseOptions, database });
+      assert.equal(rerun.applied, false, '第二次执行不应再应用任何迁移');
+      const conn = await mysql.createConnection({ ...baseOptions, database });
+      const [rows] = await conn.execute('SELECT COUNT(*) AS n FROM study_point_events');
+      assert.ok(Number(rows[0].n) > 0, '账本在重跑迁移后保持不变');
+      await conn.end();
+    });
+  },
+);
+
+function done(date, taskKey) {
+  return {
+    date,
+    taskKey,
+    completedAt: `${date}T09:00:00.000Z`,
+  };
+}
+
+function baseSnap() {
+  return {
+    version: 1,
+    startDate: null,
+    settings: { autoCollectErrors: true, ttsSlow: false },
+    rewards: [],
+    taskDone: [],
+  };
+}

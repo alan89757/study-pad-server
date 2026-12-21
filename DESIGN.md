@@ -1,0 +1,244 @@
+# study-pad-server 设计定稿
+
+小步学习（`E:\project\study-pad`）的后端服务：Node.js + NestJS + MySQL，把学习机 App 的**学习操作**持久化入库。
+
+> 本文是评审稿。确认后才开始写实现代码。
+> `E:\project\tomato-server` **只作为工程架构参考**（迁移器、配置校验、版本并发、部署手顺），
+> 其业务表、字段、接口、领域概念（tasks / collections / timer / stats 等）**一律不带入本项目**。
+
+---
+
+## 1. 已锁定的边界
+
+| 主题 | 结论 |
+| --- | --- |
+| 目标 | 云端持久化备份（换设备不丢错题）+ 家长看板读云端数据。本期**不做独立网页看板**，看板仍在 App 内的 ParentScreen，只是数据改读后端 |
+| 课程正文 | **不入库**。课文、题目、听力、口语、周测继续内置在 `src/content.ts`，随 APK 版本走。库里只有"操作结果" |
+| 同步粒度 | 快照（`PUT /snapshot`）承载低频状态；`sessions` 批量幂等追加；**错题走细粒度 CRUD**（增删改最频繁且带文件） |
+| 统计口径 | **服务端为唯一口径**：`GET /api/stats` 由 SQL 派生；App 联网读服务端，离线显示上次缓存并标注"数据截至 X"。客户端不再自己算 stats/badges/streak |
+| 积分 | **服务端账本唯一**。积分流水表 `study_point_events` + 物化余额；`PUT /snapshot` **绝不接受 `points` 字段**（收到即 400） |
+| 每日全勤 +20 | **客户端判定**（依赖未入库的 `WEEK_PLANS`），服务端靠唯一键 `UNIQUE(user_id, ref_id)` 保证只发一次 |
+| 照片 | 上传到**服务器本地磁盘**（multer + 鉴权流式下载），不引入 OSS。**录音仍留设备本地，不上传** |
+| 认证 | 复用参考项目的形状：scrypt 口令哈希 + 随机 token 的 SHA-256 入库 + 7 天会话 + 全局 `X-API-Key` 双层 |
+| 传输 | 先明文 HTTP（与现网一致），但 baseUrl、明文例外主机、HTTPS 全部做成配置，日后可只改配置切换 |
+| 部署 | 同一台阿里云 ECS（杭州）新开 **3001** 端口、新建 `study_pad` 库，pm2 挂 `study-pad-server`，不碰 tomato |
+| 本地调试 | 复用本机已有的 MySQL 8.4 服务（端口 3306），只新建 `study_pad`，**绝不触碰同实例里的 `tomato_todo` / `sanlong`** |
+| 包管理 | 后端 **pnpm**（本机 12.30.1 / Node v26）；前端 **npm**（现状 `package-lock.json`） |
+
+---
+
+## 2. 技术栈与目录
+
+`pnpm` + ESM + TypeScript 严格模式 + NestJS 12（`@nestjs/platform-express` → Express 5）+ `zod` + `mysql2` 裸 SQL（**无 ORM、无 auto-sync**）+ `@nestjs/swagger` + `node --test`。
+
+```
+study-pad-server/
+  sql/001_init.sql              编号迁移，可审阅的建表 SQL
+  scripts/
+    setup-db.ps1 / setup-db.sql 一次性建库建号（你执行，root 密码不经我手）
+    migrate.mjs                 迁移 runner：GET_LOCK 串行 + schema_migrations 校验和
+    smoke.mjs                   只读冒烟
+    package-deploy.ps1          可选 zip 兜底
+  src/
+    config.ts                   zod 校验 env，缺项/密钥过短直接启动失败（报错只列 key 名）
+    main.ts                     全局前缀 api、CORS、Swagger、HttpErrorFilter、RevisionInterceptor
+    auth/                       login / me / logout，users + auth_sessions
+    study/                      schemas.ts(zod) snapshot.service.ts errors.service.ts
+                              files.controller.ts stats.ts study.service.ts
+    uploads/                    仅本地开发用；生产走 UPLOAD_DIR 绝对路径
+  test/                         domain / auth / api(.mjs, 真 MySQL 随机临时库)
+  DEPLOY.md  DESIGN.md  .env.example
+```
+
+版本策略：范围符对齐参考项目（`@nestjs/*@^12.0.1`、`typescript@^6.0.2`、`zod@^4`、`mysql2@^3.24`、`express@^5`），`packageManager` 写 **`pnpm@12.30.1`**（本机真实版本，不照抄 tomato 的 11.19.0），`engines.node: ">=22"`。
+
+---
+
+## 3. 数据模型
+
+约定（全部沿用参考工程，与 MySQL 8.4 + 阿里云 Linux 均安全）：`ENGINE=InnoDB`、`utf8mb4` / `utf8mb4_0900_ai_ci`；表名列名**全小写 snake_case**（本机 `lower_case_table_names=1`，Linux 大小写敏感，混用必炸）；业务主键 `VARCHAR(128) COLLATE utf8mb4_bin`（**客户端生成，离线可写**）；用户主键 `INT UNSIGNED AUTO_INCREMENT`；时间 `DATETIME(3)` 存 UTC；**天粒度日期用 `DATE` 列原样存设备本地日**（不做时区换算，否则"今日任务/连续打卡"会差一天）。
+
+### 3.1 `study_state`（每个用户一行，低频状态）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `user_id` | `INT UNSIGNED PK` | → `users.id` ON DELETE CASCADE |
+| `revision` | `BIGINT UNSIGNED` | 乐观锁，出 `ETag` |
+| `points` | `INT NOT NULL DEFAULT 0` | **物化余额**，只由服务端在事务里按流水重算 |
+| `start_date` | `DATE NULL` | 来自 `AppState.startDate` |
+| `settings` | `JSON NOT NULL` | `autoCollectErrors`、`ttsSlow` |
+| `updated_at` | `DATETIME(3)` | |
+
+`AppState.points` / `bonusDates` 不再由客户端上报：前者来自流水汇总，后者来自 `study_bonus_days` 表。
+
+### 3.2 `study_task_done`（把 `progress: Record<date, Record<taskKey, bool>>` **拍平成行**）
+
+`PK(user_id, date, task_key)` + `completed_at DATETIME(3)` + `INDEX(user_id, date)`。
+`task_key` 即前端 `PlanTask.key`（如 `mon-read-guanchao`）。这样才能直接 SQL 出"本周完成几个任务""学习天数"。
+
+### 3.3 `study_sessions`（`Session[]`）
+
+`PK(user_id, id)`，列：`date DATE`、`content_id`、`title`、`subject ENUM('chinese','english','mixed')`、`skill ENUM('reading','writing','listening','speaking','review','quiz')`、`correct`、`total`、`short_total`、`short_passed`、`created_at_ms BIGINT`（前端原始 `createdAt` 毫秒）。索引：`(user_id,date)`、`(user_id,subject,skill)`。
+`INSERT IGNORE` 追加 ⇒ 天然幂等，断网重传不会重复计数。
+
+### 3.4 `study_errors`（`ErrorItem[]` 两类合并一表）
+
+`PK(user_id, id)`；公共列 `kind ENUM('photo','question')`、`subject ENUM('chinese','english')`、`unit`、`cause ENUM('不会','审题错','粗心','没做完','待分析')`、`source_label`、`note`、`review_count`、`correct_streak`、`mastered TINYINT(1)`、`created_at`、`updated_at`、`last_reviewed_at`；
+question 专用 `question_kind ENUM('choice','fill')`、`prompt TEXT`、`options JSON`、`answer_index`、`acceptable JSON`、`explanation TEXT`、`context TEXT`、`audio_script TEXT`、`skill ENUM('reading','listening')`；
+photo 专用 `file_id BIGINT NULL` → `study_files.id`。
+索引 `(user_id, mastered, last_reviewed_at)`——直接服务 `dueErrorQueue()` 的"未掌握、按最久没复习排前"。
+
+### 3.5 `study_files`
+
+`id BIGINT AI PK`、`user_id`、`sha256 CHAR(64) ascii`、`stored_name`、`mime ENUM('image/jpeg','image/png','image/webp')`、`bytes INT UNSIGNED`、`width/height SMALLINT NULL`、`created_at`、`UNIQUE(user_id, sha256)`。
+磁盘路径 `UPLOAD_DIR/<user_id>/<sha256[0:2]>/<sha256>.<ext>`，**文件名不含任何可猜信息**，URL 是 `/api/files/:id`。
+
+### 3.6 `study_point_events`（积分账本）
+
+`id BIGINT AI PK`、`user_id`、`ref_id VARCHAR(160) utf8mb4_bin`、`delta INT`、`reason ENUM('task_done','daily_bonus','review_correct','review_mastered','redeem','manual')`、`created_at`，**`UNIQUE(user_id, ref_id)`**。
+
+`ref_id` 规则（决定幂等性，客户端生成、服务端只认这个键）：
+
+| 事件 | `ref_id` | `delta` |
+| --- | --- | --- |
+| 完成任务 | `task:<date>:<taskKey>` | +10 |
+| 每日全勤 | `bonus:<date>` | +20 |
+| 错题重做对 | `review:<客户端 reviewId>` | +5 |
+| 因该次掌握 | `master:<客户端 reviewId>` | +10 |
+| 兑换奖励 | `redeem:<客户端 redemptionId>` | −cost |
+
+`points = SUM(delta)`，在**同一事务内**重算写回 `study_state.points`。重复上行被 `INSERT IGNORE` 吃掉 ⇒ 不会重复加分/扣分。
+
+### 3.7 `study_bonus_days`
+
+`PK(user_id, date)` + `awarded_at`。既是全勤判定的历史留痕，也是 `AppState.bonusDates` 的新家。
+
+### 3.8 `study_rewards` / `study_redemptions`
+
+rewards：`PK(user_id, id)`、`name VARCHAR(80)`、`cost SMALLINT`、`custom TINYINT(1)`（区分内置 3 条与家长自加）、`created_at`。
+redemptions：`PK(user_id, id)`、`reward_name`、`cost`、`date DATE`、`created_at`。**兑换必须走接口**（要扣账本），不在快照里。
+
+### 3.9 `users` / `auth_sessions`
+
+与参考工程同形：`username VARCHAR(64) ascii_bin UNIQUE`、`password_hash VARCHAR(256)`（scrypt，`salt:key`）、`token_hash CHAR(64) ascii_bin PK`（库内只存 SHA-256 摘要）、`expires_at` + 过期索引。**不做注册/找回密码**，首个管理员由环境变量幂等创建。
+
+---
+
+## 4. 接口
+
+全局前缀 `/api`，Swagger 在 `/api/docs`。除 `/health`、`/auth/login` 外都需要 `X-API-Key`（prod ≥32 字符）**且** `Authorization: Bearer <64hex>`；成功响应带 `ETag: "<revision>"` 与 `X-Study-Pad-Data-Scope: user:<id>`（客户端据此确认没连错环境）。错误体沿用 `{statusCode, message, error, timestamp, errors?}`；校验失败 400、缺 `If-Match` 428、版本冲突 409、未登录 401、超限 413。JSON 字段 **camelCase**，DB 列 snake_case，映射手写。请求体上限 **2 MB**（照片走 multipart，不进 JSON）。
+
+```
+GET    /api/health                          { status, database }
+POST   /api/auth/login                      { username, password } → { user, token, expiresAt }
+GET    /api/auth/me                         → { id, username }
+POST   /api/auth/logout
+
+GET    /api/snapshot                        全量读：state + taskDone + sessions + errors + rewards + redemptions + points
+PUT    /api/snapshot            If-Match    低频写：settings / startDate / rewards / taskDone / bonusDates
+                                             ⚠ 出现 points / sessions / errors / redemptions 字段 → 400
+POST   /api/sessions/batch                  { sessions: [...] } INSERT IGNORE 幂等追加
+GET    /api/errors                          ?mastered=0
+POST   /api/errors                          新增或按 id 更新题目错题（含"已在库则清零 streak"的既有语义）
+PATCH  /api/errors/:id                      改 cause / note
+DELETE /api/errors/:id                      删行；若该文件不再被引用则一并删除磁盘文件
+POST   /api/errors/:id/reviews              { id, correct, reviewCount, correctStreak, mastered, at } 幂等发分
+POST   /api/errors/:id/photo                multipart file ≤ MAX_PHOTO_BYTES，服务端校验 magic number
+GET    /api/files/:id                       鉴权流式返回，Cache-Control: private
+POST   /api/redemptions                     { id, rewardName, cost, date } 余额不足 → 409
+GET    /api/stats?days=7                    服务端派生：正确率、学习天数、任务数、错题分布、连续天数、徽章、points
+```
+
+`/api/stats` 输出的字段名与前端 `Stats` / `Badge[]` 接口**保持一致**，ParentScreen 只做渲染，不再自己算。
+
+---
+
+## 5. 前端（`study-pad`）接线方案
+
+AsyncStorage **仍是设备端主缓存**（App 秒开、断网可玩），后端是**云端副本 + 统计口径**。所有同步都是"先落本地、再入队、后台重放"，UI 永不 await 网络。
+
+新增文件：
+
+- `src/api/client.ts`：baseUrl 与 token 从本地配置读；统一带 `X-API-Key` + Bearer；导出 `snapshot()/putSnapshot()/appendSessions()/upsertError()/deleteError()/reviewError()/uploadPhoto()/redeem()/stats()`。
+- `src/sync/outbox.ts`：`AsyncStorage` 键 `xiaobu:outbox:v1`，存待发消息。`snapshot` 类操作**合并为最新一条**，`sessions` 按 id 去重合并，其余按序保留。
+- `src/sync/sync.ts`：排空循环。触发时机：App 回前台、网络恢复、每次变更后 debounce 3 秒、家长页"立即同步"。失败按指数退避重试，队列不清空。
+- `src/screens/Parent.tsx` 底部新增折叠的**「云端同步」**区：API 地址、用户名密码、登录/退出、上次同步时间、待同步条数、立即同步、**重新上传全部**。**孩子日常完全不感知登录**。
+- `plugins/with-api-network.cjs` + `app.json`：仿参考工程，只为配置里的少数主机开明文 HTTP 例外，其余仍禁止。
+- `.env.example`：`EXPO_PUBLIC_API_URL`、`EXPO_PUBLIC_API_KEY`。
+
+**首次上云**（当前设备无历史数据）：登录后若服务端为空 → 直接把本机 `state`/`errors` 全量上行；若服务端已有数据 → 以服务端为准覆盖本机并留一份本地备份键。同一 `id` 冲突一律取较新 `updatedAt`。
+
+**409 处理**：收到 409 不覆盖服务端——重新 `GET`、按上述规则合并、再试一次；仍失败则留在队列里，家长页显示"同步待处理 N 条"。
+
+---
+
+## 6. 环境变量
+
+`.env.example`（真实 `.env` 进 `.gitignore`）：
+
+```dotenv
+NODE_ENV=development
+HOST=0.0.0.0
+PORT=3001
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_USER=study_pad_app
+DB_PASSWORD=
+DB_NAME=study_pad
+API_KEY=
+ADMIN_USERNAME=
+ADMIN_PASSWORD=
+CORS_ORIGINS=http://localhost:8081
+UPLOAD_DIR=
+MAX_PHOTO_BYTES=8388608
+TOTAL_PHOTO_BYTES=1610612736
+```
+
+生产硬性校验（`config.ts`，`zod`）：`API_KEY ≥ 32`、`ADMIN_USERNAME`/`ADMIN_PASSWORD` 非空且密码 ≠ `123456`、`UPLOAD_DIR` 必须是绝对路径。违反即拒绝启动，且**错误信息只列 key 名，绝不打印值**。
+
+---
+
+## 7. 照片上传与访问（唯一必须偏离参考工程之处）
+
+参考工程完全没有文件上传能力，因此这一节是新写的，规则：
+
+1. `POST /api/errors/:id/photo` 用 multer **内存存储**，立刻校验：`Content-Length` 与 `MAX_PHOTO_BYTES`（默认 8 MB）、文件头 magic number（JPEG `FF D8 FF` / PNG `89 50 4E 47` / WEBP `RIFF....WEBP`），**不信客户端 MIME**；
+2. 算 sha256 → `UNIQUE(user_id, sha256)` 命中即复用（防重试重复），否则落盘；
+3. 单用户总量配额（默认 1.5 GB / 200 张），超额返回 413/429；
+4. 访问只能走 `GET /api/files/:id`，双凭证校验 + 校验 `file.user_id`，**没有任何公开静态目录**；
+5. 删除错题时引用计数归零才删磁盘文件；
+6. 磁盘文件不参与数据库备份 —— `DEPLOY.md` 里明确要求 ECS 快照覆盖 `UPLOAD_DIR`。
+
+> 注意：本条与前端 `README.md` 现有表述"照片、录音不上传"冲突。落地时同步改 README：**照片上云（可关）、录音仍留本机**。
+
+---
+
+## 8. 测试与验证
+
+`pnpm typecheck` / `pnpm lint` / `pnpm test` / `pnpm test:e2e` / `pnpm smoke`。
+
+- 单元测试：zod schema 边界（枚举、日期格式、`taskKey` 长度）、`ref_id` 生成规则、stats 每条派生规则的 SQL 断言。
+- E2E：**随机临时库 `study_test_<16hex>`**，跑完 DROP，绝不碰 `study_pad`。覆盖：快照往返、并发 `If-Match` 冲突返回 409 且原数据不变、校验失败不写入、sessions 重复 id 幂等、**同一 `ref_id` 重复上行不重复加分**、错题删除的磁盘文件级联、`X-API-Key` 缺失 401、重启后数据持久。
+- 迁移器专项：重复执行不报错、改动已应用的 SQL 文件被校验和拦住。
+
+---
+
+## 9. 必须记入交付的风险清单
+
+1. **现网 tomato 疑似仍是默认账号 `admin/123456`，且公网明文 HTTP**（`auth.service.ts` 首启幂等创建，README 无改密记录）。建议尽快改密。
+2. **本机 3306 监听在 `::`（所有网卡）**，同实例含真实库 `tomato_todo`、`sanlong`。本方案把应用账号锁 `@127.0.0.1`，但**建议你另行为 `my.ini` 加 `bind-address=127.0.0.1`**（需重启服务，属改动你的环境，等你点头再做）。
+3. 明文 HTTP 下口令与照片在 4G 上可被同网段观测。当前按现网形态交付，**切换 HTTPS（域名 + ICP 备案 + nginx + 证书）只需改配置与 baseUrl**。
+4. 服务端统计口径迁移后，若 SQL 与旧 `logic.ts` 有出入，家长看板数字会变（尤其 `streak` 的"今天没学则从昨天起算"规则）。E2E 会对每条规则写断言。
+5. 照片进云端 = 孩子试卷数据离开设备。请确认你接受，并确认 ECS 有快照/备份策略。
+
+---
+
+## 10. 落地顺序（确认后执行）
+
+1. 后端骨架 + `sql/001_init.sql` + `migrate.mjs` → 你跑 `setup-db.ps1` 建库建号 → `pnpm db:migrate` 本地跑通。
+2. `config.ts` + DB 池 + auth（照参考形状）+ Swagger + health。
+3. snapshot / sessions / errors / files / redemptions / stats 全实现 + 单测 + e2e 全绿。
+4. `DEPLOY.md` + `package-deploy.ps1`，Workbench 上 ECS：clone → install → build → migrate → pm2 起 `study-pad-server` → 安全组放行 3001。
+5. 回前端接线（第 5 节全部文件）→ 模拟器/MuMu 联调 → 真机 → 重打 APK。
+
+**第 3 步做完就会冻结接口**，前端接线不返工。
