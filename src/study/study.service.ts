@@ -180,6 +180,48 @@ export class StudyService {
     }
   }
 
+  /**
+   * 冷启动恢复用的明细读取。快照 PUT 不接受这两类，
+   * 但 GET 必须带上，否则换设备后练习历史与错题本拉不回来。
+   */
+  async listSessions(userId: number) {
+    const [rows] = await this.db.pool.execute<
+      (RowDataPacket & {
+        id: string;
+        date: string;
+        content_id: string;
+        title: string;
+        subject: string;
+        skill: string;
+        correct: number | null;
+        total: number | null;
+        short_total: number | null;
+        short_passed: number | null;
+        created_at_ms: string;
+      })[]
+    >(
+      `SELECT id, date, content_id, title, subject, skill, correct, total,
+              short_total, short_passed, created_at_ms
+         FROM study_sessions WHERE user_id = ?
+        ORDER BY date ASC, created_at_ms ASC`,
+      [userId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      date: row.date,
+      contentId: row.content_id,
+      title: row.title,
+      subject: row.subject,
+      skill: row.skill,
+      correct: row.correct === null ? undefined : Number(row.correct),
+      total: row.total === null ? undefined : Number(row.total),
+      shortTotal: row.short_total === null ? undefined : Number(row.short_total),
+      shortPassed:
+        row.short_passed === null ? undefined : Number(row.short_passed),
+      createdAt: Number(row.created_at_ms),
+    }));
+  }
+
   // ---------------------------------------------------------------- 写入
 
   /**

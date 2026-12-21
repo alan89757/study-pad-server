@@ -18,7 +18,7 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",
-    "lint": "oxlint --type-aware src/",
+    "lint": "oxlint src/ test/ scripts/",
     "db:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-db.ps1",
     "db:migrate": "node scripts/migrate.mjs",
     "db:backup": "node scripts/backup-schema.mjs",

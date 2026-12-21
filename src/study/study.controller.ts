@@ -58,12 +58,21 @@ export class StudyController {
 
   @Get('snapshot')
   @ApiOperation({
-    summary: '读取全量快照，响应 ETag 用于写入版本检查',
+    summary:
+      '读取全量快照（状态 + 练习明细 + 错题），响应 ETag 用于写入版本检查；换设备恢复靠它',
   })
   async snapshot(@Req() request: Request) {
     const userId = currentUserId(request);
-    const value = await this.study.getSnapshot(userId);
-    return new Versioned(value, value.revision, userId);
+    const [value, sessions, errors] = await Promise.all([
+      this.study.getSnapshot(userId),
+      this.study.listSessions(userId),
+      this.errors.list(userId, {}),
+    ]);
+    return new Versioned(
+      { ...value, sessions, errors },
+      value.revision,
+      userId,
+    );
   }
 
   @Put('snapshot')
