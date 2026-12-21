@@ -259,11 +259,19 @@ TOTAL_PHOTO_BYTES=1610612736
 1. ✅ 工程骨架 + `sql/001_accounts.sql`、`sql/002_study.sql` + `migrate.mjs`
 2. ✅ `config.ts` + DB 池 + auth + Swagger + health
 3. ✅ 全接口实现；**单测 25 + e2e 29 全绿、lint 0 错、真机冒烟 11/11 通过 ⇒ 接口已冻结**
-4. ⏳ `DEPLOY.md` 定稿（等 ECS 探测：Node 版本、有无 git、磁盘余量）
-5. ✅ 前端 `src/api` + `src/sync` + 家长页云端同步区 + 网络配置插件（`npx tsc --noEmit` 通过）
-6. ⏳ 你本机跑 `pnpm db:setup` 建库 → 真机联调 → 重打 APK
+4. ✅ `DEPLOY.md` + `scripts/package-deploy.ps1` + `ecosystem.config.cjs` + `scripts/backup-schema.mjs`
+5. ✅ 前端 `src/api` + `src/sync`（含 `CloudPhoto`）+ 家长页云端同步区 + 网络配置插件
+6. ✅ 已推送 GitHub：后端 `alan89757/study-pad-server`、前端 `alan89757/study-pad`
+7. ⏳ 你本机建库二选一：`pnpm db:setup`（走已有 MySQL，需 root 一次）或 `pnpm db:dev`（隔离实例，零凭据）
+8. ⏳ ECS 上线（需你贴 Workbench 探测结果：Node 版本、有无 git、磁盘余量）+ 真机联调 + 重打 APK
 
-> 本轮验证是在一个**临时独立初始化的 MySQL 8.4 实例**（端口 3307、独立 datadir、
-> `lower_case_table_names=0` 以等同阿里云 Linux 的大小写敏感行为）上完成的，
-> 未使用也未改动你已有的 `MySQL` 服务、`tomato_todo`、`sanlong`。
+### 已完成的验证手段（不是推断）
+
+- 后端：在一个**独立初始化的 MySQL 8.4 实例**上跑通迁移、e2e、真实进程冒烟。
+  该实例只绑回环、只建 `study_pad`，**未使用也未改动你已有的 `MySQL` 服务、`tomato_todo`、`sanlong`**。
+- 一次曾在 `lower_case_table_names=0`（等同阿里云 Linux 大小写敏感）的实例上验证通过。
+- 前端：`npx tsc --noEmit` 通过；`npx expo config --type introspect` 确认插件真的注入了
+  `android:networkSecurityConfig` 与按 http 判定的 `usesCleartextTraffic`。
+- 打包脚本：注入含密钥的假 `.env` 实测守卫会拦截；产物经解包复查不含 `.env`/`node_modules`/`uploads`。
+
 
