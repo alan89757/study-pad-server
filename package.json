@@ -19,7 +19,7 @@
     "start:prod": "node dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",
     "lint": "oxlint src/ test/ scripts/",
-    "db:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-db.ps1",
+    "db:setup": "node scripts/setup-db.mjs",
     "db:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-db.ps1",
     "db:dev:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-db.ps1 -Stop",
     "db:migrate": "node scripts/migrate.mjs",

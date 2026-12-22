@@ -13,37 +13,40 @@
 
 ## 启动
 
+### A. 用你本机已有的 MySQL（默认路径）
+
 ```powershell
 pnpm install
-pnpm db:setup      # 交互式建库建号，写 .env（root 密码只在内存中，不落盘不打印）
-# 再手工往 .env 填 ADMIN_USERNAME / ADMIN_PASSWORD
-pnpm db:migrate
-pnpm start:dev
+pnpm db:setup      # 逐条建库建号授权，root 密码不回显、不落盘、不打印
+# 再往 .env 填 ADMIN_USERNAME / ADMIN_PASSWORD（留空则不会创建任何登录账号）
+pnpm start:dev     # 脚本末尾会自动跑迁移并验证应用账号连通
 ```
 
-### 或者 B：完全隔离的临时实例（不需要你任何凭据）
+`scripts/setup-db.mjs` 是**重跑安全**的：
 
-复用已安装的 mysqld 程序文件，在项目内 `.devdb\` 下初始化一个独立实例（默认端口 3307），
-只建 `study_pad`，**不读写你现有 MySQL 服务里的任何东西**：
+- 每次都会 `ALTER USER` 对齐数据库侧密码，并同步写回 `.env` 的 `DB_*`；
+- 但**不会覆盖**你已填的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` / `API_KEY`（只在为空时填入）。
+
+它建的是 `study_pad_app`（最小权限，两个 host 各一份）而不是 root，并额外授予
+`` `study\_test\_%` `` 建库权限——**因此跑 e2e 也不需要 root**。
+
+> 早期版本是 PowerShell + `mysql.exe source`，实测在非交互 stdin 下会阻塞、且对
+> 引号/编码极敏感，已整体换成 Node + mysql2（与生产同一驱动）。
+
+### B. 完全隔离的临时实例（不想动本机 MySQL 时）
 
 ```powershell
-pnpm db:dev                # 初始化 + 启动 + 建库建号 + 写 .env.dev + 迁移
-Copy-Item .env.dev .env
+pnpm db:dev                # 在 .devdb 下初始化独立实例，默认端口 3307
+Copy-Item .env.dev .env    # 注意：这会把 DB_PORT 改成 3307
 pnpm start:dev
-# 用完： pnpm db:dev:stop ；彻底清除：再删掉 .devdb 目录与 .env.dev
+pnpm db:dev:stop           # 用完停掉；再删 .devdb 与 .env.dev 即彻底清除
 ```
 
-该实例 `bind-address=127.0.0.1`；实测从局域网 IP 连接被 `ERROR 1130` 拒绝。
-重跑 `pnpm db:dev` 安全：密钥复用 `.env.dev` 里已有的值，迁移幂等。
+> ⚠️ 走过 B 之后若改回 A，**记得把 `.env` 的 `DB_PORT` 改回 3306**——否则服务会连一个
+> 已经不存在的 3307 实例（报 `ECONNREFUSED`，是本机最常踩的一次坑）。
 
 - 健康检查：<http://localhost:3001/api/health>
 - 接口文档：<http://localhost:3001/api/docs>（OpenAPI JSON：`/api/docs-json`）
-
-`scripts/setup-db.ps1` 需要一次 MySQL root 密码，用于创建 `study_pad` 库、`study_pad_app` 账号，
-并把 `study\_test\_%` 的建库权限授给该账号——因此**跑 e2e 也不需要 root**。
-
-> **账号要建两个 host**（`localhost` 与 `127.0.0.1`）：MySQL 常把 127.0.0.1 反解成 `localhost`，
-> 只建一个会出现"命令行能连、应用连不上"。两个脚本都已这么处理（实测踩过）。
 
 ### MySQL 8.4 的连接加密
 

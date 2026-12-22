@@ -35,7 +35,7 @@
 study-pad-server/
   sql/001_init.sql              编号迁移，可审阅的建表 SQL
   scripts/
-    setup-db.ps1 / setup-db.sql 一次性建库建号（你执行，root 密码不经我手）
+    setup-db.mjs                  一次性建库建号（Node + mysql2，重跑安全）
     migrate.mjs                 迁移 runner：GET_LOCK 串行 + schema_migrations 校验和
     smoke.mjs                   只读冒烟
     package-deploy.ps1          可选 zip 兜底
@@ -243,6 +243,10 @@ TOTAL_PHOTO_BYTES=1610612736
 | 8 | `assertNoLedgerFields` 抛裸 `ValidationError` | 快照带 `points` 返回 500 而非 400 | 统一走 `validateSnapshot()` 转 `BadRequestException` |
 | 9 | `db:backup`、`ecosystem.config.cjs`、打包脚本均被引用但**当时不存在** | `pnpm db:backup` 必失败；部署手顺落不了地 | 全部补齐；打包脚本用注入假 `.env` 实测守卫会拦 |
 | 10 | `setup-db.ps1` 用 `-e "source C:\..."` | mysql 客户端把路径里的 `\U` 当命令 ⇒ `Unknown command '\U'`，**首次 `pnpm db:setup` 就崩** | 路径统一转正斜杠 |
+| 11 | 整条 PowerShell + `mysql.exe` 建库链路 | 实测在**非交互 stdin 下直接阻塞**（`Read-Host` 挂住），且对引号/编码极敏感、无逐条错误定位 | 整体改写为 `scripts/setup-db.mjs`（Node + mysql2，与生产同一驱动），逐条执行逐条报错；旧 ps1/sql 已删除 |
+| 12 | `db-utils.mjs` 在**模块加载时**就把 `DB_*` 固化成常量 | `setup-db.mjs` 里 `ALTER USER` 改了密码后静态 `import` 的 `migrate()` 仍拿旧密码 ⇒ `ER_ACCESS_DENIED` | 改为设好环境变量后 `await import('./migrate.mjs')` |
+| 13 | 建库脚本重跑会重新生成密码 | 若 `.env` 采用"只补空值"策略，数据库侧已改而 `.env` 留旧值 → 重跑即断连；反过来无脑覆盖又会抹掉用户填的 `ADMIN_*` | 区分强制键（`DB_*`）与保留键（`ADMIN_*` / `API_KEY`），并新增 `ADMIN_*` 不被覆盖的回归验证 |
+| 14 | `.env.dev`（临时实例，`DB_PORT=3307`）被复制成 `.env` | 实例已停 → `ECONNREFUSED`，排查成本高 | 交付中已清除 `.env.dev` / `.devdb`，README 明确标注两条路径的端口差异 |
 
 ## 10. 遗留风险
 
