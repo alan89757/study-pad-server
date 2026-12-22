@@ -266,8 +266,22 @@ TOTAL_PHOTO_BYTES=1610612736
 4. ✅ `DEPLOY.md` + `scripts/package-deploy.ps1` + `ecosystem.config.cjs` + `scripts/backup-schema.mjs`
 5. ✅ 前端 `src/api` + `src/sync`（含 `CloudPhoto`）+ 家长页云端同步区 + 网络配置插件
 6. ✅ 已推送 GitHub：后端 `alan89757/study-pad-server`、前端 `alan89757/study-pad`
-7. ⏳ 你本机建库二选一：`pnpm db:setup`（走已有 MySQL，需 root 一次）或 `pnpm db:dev`（隔离实例，零凭据）
-8. ⏳ ECS 上线（需你贴 Workbench 探测结果：Node 版本、有无 git、磁盘余量）+ 真机联调 + 重打 APK
+7. ✅ 本机 MySQL(3306) 建库：`study_pad_app` 最小权限账号 + 13 张表 + 迁移登记
+8. ✅ **真机链路验证**（vivo 镜像模拟器，1600x900 横屏，Android 15）：
+   - APK 内 JS bundle 确认已内联 `http://192.168.2.5:3001/api` 与 API_KEY
+   - 设备直连宿主局域网 IP：`HTTP/1.1 200 {"status":"ok","database":"up"}`，无需改防火墙
+   - App 内登录 → `auth_sessions` 由 3 增至 4 行，`study_state` 建行
+   - App 内完成微写作打卡 → `study_task_done` 落 `tue-micro-1`、
+     `study_point_events` 落 `task:2026-12-22:tue-micro-1` +10、余额 10、revision 3
+   - 存储的 `date` 确为设备本地日 `2026-12-22`（非 UTC 偏移值），API 返回已归一 ISO
+   - 服务端派生 `streak=1 / daysStudied=1 / tasksDone=1 / writingCount=1` 与本机一致
+9. ⏳ ECS 上线（仍需你提供 Workbench 探测：`node -v / git --version / df -h /`）
+
+### 真机验证时发现的前端缺陷
+
+`runSync()` 结束时刷新了统计缓存并写入 AsyncStorage，但**没有回推 React 状态**，
+导致家长页停留在上一次登录时的旧数字（实测：库里 `streak=1`，界面显示 0）。
+已加 `onStatsUpdate` 订阅修复，并重新打包验证。
 
 ### 已完成的验证手段（不是推断）
 
