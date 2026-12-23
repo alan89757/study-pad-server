@@ -398,9 +398,11 @@ export class QuestionsService {
       params,
     );
     const [rows] = await this.db.pool.query<QuestionRow[]>(
+      // 先按批次、再按批次内的录入顺序：否则第二批的 sort_order 从 0 重新开始，
+      // 会和第一批交错，看着像编号乱了。无批次的行（手工建）排在最前。
       `SELECT ${SELECT_COLUMNS} FROM questions
         WHERE ${where.join(' AND ')}
-        ORDER BY course, grade, volume, sort_order, id
+        ORDER BY COALESCE(batch_id, 0) ASC, sort_order ASC, id ASC
         LIMIT ? OFFSET ?`,
       [...params, query.limit, query.offset],
     );
