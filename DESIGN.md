@@ -13,7 +13,7 @@
 | 主题 | 结论 |
 | --- | --- |
 | 目标 | 云端持久化备份（换设备不丢错题）+ 家长看板读云端数据。本期**不做独立网页看板**，看板仍在 App 内的 ParentScreen，只是数据改读后端 |
-| 课程正文 | **不入库**。课文、题目、听力、口语、周测继续内置在 `src/content.ts`，随 APK 版本走。库里只有"操作结果" |
+| 课程正文 | **题目已改为入库**（见 §12 批量录题）：题源来自 `study-pad-web` 上传的 Excel/Word/Markdown，落在 `questions` 表。**课文正文、听力原文、口语与习作题干仍内置在 App 的 `src/content.ts`**，随 APK 版本走。库里依然是"操作结果 + 题库" |
 | 同步粒度 | 快照（`PUT /snapshot`）承载低频状态；`sessions` 批量幂等追加；**错题走细粒度 CRUD**（增删改最频繁且带文件） |
 | 统计口径 | **服务端为唯一口径**：`GET /api/stats` 由 SQL 派生；App 联网读服务端，离线显示上次缓存并标注"数据截至 X"。客户端不再自己算 stats/badges/streak |
 | 积分 | **服务端账本唯一**。积分流水表 `study_point_events` + 物化余额；`PUT /snapshot` **绝不接受 `points` 字段**（收到即 400） |
@@ -147,6 +147,23 @@ POST   /api/errors/:id/photo                multipart file ≤ MAX_PHOTO_BYTES�
 GET    /api/files/:id                       鉴权流式返回，Cache-Control: private
 POST   /api/redemptions                     { id, rewardName, cost, date } 余额不足 → 409
 GET    /api/stats?days=7                    服务端派生：正确率、学习天数、任务数、错题分布、连续天数、徽章、points
+
+GET    /api/subjects                        课程字典（math/chinese/english，subjects 表可扩充）
+GET    /api/auth/me                         → { id, username, grade, volume }
+PATCH  /api/auth/me                         { grade?, volume? }                    改当前账号的年级册次
+POST   /api/questions/import                结构化题目数组批量入库（去重 + 批次）
+GET    /api/questions                       ?course&grade&volume&unit&type&knowledge&batchId&status&q&limit&offset
+GET    /api/questions/facets                某册已有章节与知识点，喂筛选下拉
+GET    /api/questions/:code                 单题（管理视图，含答案）
+PATCH  /api/questions/:code                 改内容；course/grade/volume 一律 400
+DELETE /api/questions/:code                 默认软删 archived；?hard=true 仅未进卷的题可用
+POST   /api/questions/delete                { codes: [...] } → { deleted, archived, refused }
+GET    /api/import-batches                  批次列表
+DELETE /api/import-batches/:id              整批撤销（软删该批创建的题）
+POST   /api/papers/draw                     抽一卷并落库；同日幂等，redraw=true 先作废旧卷
+GET    /api/papers                          卷列表
+GET    /api/papers/:code                    ?view=answer（默认，服务端剥掉答案）| ?view=manage
+DELETE /api/papers/:code                    作废，不物理删
 ```
 
 `/api/stats` 输出的字段名与前端 `Stats` / `Badge[]` 接口**保持一致**，ParentScreen 只做渲染，不再自己算。
@@ -291,5 +308,65 @@ TOTAL_PHOTO_BYTES=1610612736
 - 前端：`npx tsc --noEmit` 通过；`npx expo config --type introspect` 确认插件真的注入了
   `android:networkSecurityConfig` 与按 http 判定的 `usesCleartextTraffic`。
 - 打包脚本：注入含密钥的假 `.env` 实测守卫会拦截；产物经解包复查不含 `.env`/`node_modules`/`uploads`。
+
+---
+
+## 12. 批量录题与抽卷（`sql/003_questions.sql`）
+
+需求来自家长侧：手上一份 Excel/Word 的题集，要一次录进题库，孩子在 App 里做。
+设计前已确认的边界（**这些是决策，不是待议项**）：
+
+| 主题 | 结论 |
+| --- | --- |
+| 解析在哪一端 | **网页端解析**。浏览器用 exceljs / jszip+DOMParser 读文件，归一化成结构化 JSON 后 `POST /api/questions/import`。后端**不引入任何 xlsx/docx 依赖**，也不接 multipart |
+| 为什么在前端 | Word 模板的结构全靠文字约定（`答案：` 后的解析可能跨 6 个段落、填空题的真实答案常写在解析里），后端解析出错只能整体重传；前端解析能让用户**当场看到并改** |
+| 题库归属 | 独立 `questions` 表，**不复用** `study_errors`（后者是"某孩子做错的题"，带 `cause/mastered/review_count` 与 user 隔离，且 `question_kind` 只有 `choice/fill`，装不下多选/判断）。`study_errors.question_code` 是可空软链 |
+| 课程维度 | `subjects` 表（不再是硬编码 ENUM），种子 math/chinese/english；`users.grade`(1-6) + `users.volume`(1上/2下) |
+| 题型 | 模板原有 6 种去掉**不定项选择题**（按多选导入并给警告），存 `single/multi/judge/fill/essay`。判断题**不落选项**，存 `answer={"correct":bool}`，"对/错"由渲染端展开 |
+| 模板列 | 原 9 列 + 可选 `章节/知识点/材料/听力原文` = 13 列，**按表头名匹配**（允许插列换序），旧模板继续可用 |
+| 一个文件 | = 一个（课程, 年级, 册次）批次。混册要求分次导入 |
+| 去重 | `dedup_hash = sha256(course|grade|volume|归一题干|归一答案)`，唯一键兜底；`skip` 或 `overwrite` 由调用方选 |
+| 删除 | **软删** `status='archived'`；`paper_questions.question_id` 是 `ON DELETE RESTRICT`，进过卷的题物理删不掉 |
+| 图片/公式 | 两份模板都是纯文本（0 图片 0 OMML 0 OLE，已逐字节核实）。本期只建 `question_files` 预留表，不接上传 UI |
+
+### 12.1 表
+
+- `subjects` — `code` PK / `label` / `sort_order` / `enabled`
+- `questions` — `code`(业务编号，`math_4_1_0001`) / 归属三键 / `unit`/`knowledge`/`textbook` / `type` / `stem` / `options` JSON / `answer` JSON / `answer_raw` / `explanation` / `material` / `audio_script` / `sort_order` / `batch_id` / `source_row` / `dedup_hash` / `status`
+- `import_batches` — 文件名、来源类型、作用域、`total_rows/inserted/updated/skipped/failed`
+- `papers` / `paper_questions` — 卷与卷内有序题目；`rule` 存抽卷参数快照以便复现
+- `question_files` — 预留（`file_id` 复用 `study_files`）
+
+`answer` 的四种形态：`{"letters":["C"]}` / `{"letters":["A","B"]}` / `{"correct":true}` / `{"blanks":["3500","5"]}`；`essay` 为 `NULL`。原始文本始终留在 `answer_raw`，因为模板里"答案：略"是常态。
+
+### 12.2 编号为什么不可改
+
+`questions.code` 会被错题（`study_errors.question_code`）和将来的 App session `content_id` 引用。
+改年级/册次等于换编号 → 断链。因此 PATCH 拒绝 `course/grade/volume`（返回 400 并给中文原因），
+挪册只能"删了重录"。这是刻意的摩擦。
+
+### 12.3 抽卷
+
+`POST /api/papers/draw`：候选池（`status='active'`，可带 `unit`）→ 排除最近 `DRAW_NO_REPEAT_DAYS` 天出现过的题
+→ 按 `DRAW_MIX`（单选 40% / 判断 20% / 填空 25% / 主观 15%，缺该型由其他型补位）分配
+→ 用 **seed 而不是 Math.random** 洗牌（`papers.rule` 里存了 seed，同一天可复现）
+→ 落 `papers` + `paper_questions`，编号 `math_4_1_p12`。
+
+同日幂等：同一作用域当天已有 `active` 卷就直接返回（`reused:true`）；`redraw:true` 先把旧卷置 `void` 再抽。
+可用题 < `DRAW_MIN_QUESTIONS` → 400「题库不足，请先录题」。排除窗口导致不够时**自动放宽窗口**，因为用户要的是有题做。
+
+答题视图 `GET /api/papers/:code`（默认）**在服务端剥掉** `answer`/`answerRaw`/`explanation`/`audioScript`。
+现网是明文 HTTP + 共享 `X-API-Key`（密钥会进 APK），客户端隐藏答案挡不住抓包，只能靠服务端不下发。
+
+### 12.4 下期：App 接入（已定，未实现）
+
+- 数学 tab 读 `GET /api/papers/today` 或直接按章节 `GET /api/questions`；contentId 用 `paper.code`（`math_4_1_p12`）
+- 判分复用现成的 `QuestionFlow`：`single`→`answerIndex`、`fill`→`acceptable`、`judge`→展开成"对/错"两选项、`essay`→自评走 `short_total/short_passed`
+- **多选与多空填空是已知能力缺口**：RN 的 `answerIndex` 是单值、`checkFill()` 拿整条输入比整个数组，
+  两者都判不了。网页录题不受限（题库要存得下真实卷子），App 侧先把这两类降级成"纸上做 + 自评"
+- 删掉写死的 56 道题 + 语文/英语内容时，必须同步改 `WEEK_PLANS` 的 `target.id`（否则那些任务永不可完成、全勤 +20 失效）
+  与 `scripts/generate-audio.mjs`；`chineseReadings[].questions = []` 会让 `QuestionFlow` 崩（`questions[0]` 为 undefined），要加空态保护
+- `src/config.ts` 里那个 `SERVER_SUPPORTS_MATH` 开关的前置条件（ENUM 加 math）本次已完成
+
 
 

@@ -21,8 +21,17 @@ const clientId = z.string().regex(CLIENT_ID, {
   message: 'id 只允许字母、数字、冒号、下划线、连字符，长度 1～128',
 });
 
-export const SUBJECTS = ['chinese', 'english'] as const;
-export const SESSION_SUBJECTS = ['chinese', 'english', 'mixed'] as const;
+/**
+ * 数学随题库一起放开（sql/003 已把 study_errors/study_sessions 的 ENUM 追加了 math）。
+ * 老客户端不会主动上行 math，因此追加成员是向后兼容的。
+ */
+export const SUBJECTS = ['chinese', 'english', 'math'] as const;
+export const SESSION_SUBJECTS = [
+  'chinese',
+  'english',
+  'mixed',
+  'math',
+] as const;
 export const SKILLS = [
   'reading',
   'writing',
@@ -165,6 +174,8 @@ const errorCreateBase = {
   id: clientId,
   kind: z.enum(['photo', 'question']),
   subject: z.enum(SUBJECTS),
+  /** 可选：指向题库里的业务编号（questions.code）。指向不存在的题时服务端降级为空。 */
+  questionCode: clientId.optional(),
   unit: z.string().max(32).default(''),
   cause: z.enum(CAUSES).optional(),
   sourceLabel: z.string().max(80).default(''),
@@ -282,6 +293,17 @@ export const loginSchema = z
     password: z.string().min(1).max(200),
   })
   .strict();
+
+/** 账号的年级 / 册次（1=上册,2=下册）。题库与抽卷的默认作用域。 */
+export const profilePatchSchema = z
+  .object({
+    grade: z.number().int().min(1).max(6).optional(),
+    volume: z.number().int().min(1).max(2).optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, {
+    message: '至少提供一个要修改的字段',
+  });
 
 /** 校验失败时挂上字段级 issues，由控制器转成 400 + 可定位提示。 */
 export function parse<T>(schema: z.ZodType<T>, body: unknown): T {

@@ -27,13 +27,21 @@ const schema = z
     DB_SSL: z.enum(['preferred', 'required', 'disabled']).default('preferred'),
     // DB_SSL=required 时提供 CA 证书路径（如阿里云 RDS 的 ApsaraDB 证书）。
     DB_SSL_CA: z.string().default(''),
-    CORS_ORIGINS: z.string().default('http://localhost:8081'),
+    // 5173 是录题网页（study-pad-web）的 Vite dev server 默认端口。
+    // 生产走同源部署，由 Nginx 反代，不依赖这里的白名单。
+    CORS_ORIGINS: z
+      .string()
+      .default('http://localhost:8081,http://localhost:5173'),
     API_KEY: z.string().default(''),
     // 首个管理员账号由部署方提供，代码里不存在任何默认口令。
     ADMIN_USERNAME: z.string().default(''),
     ADMIN_PASSWORD: z.string().default(''),
     UPLOAD_DIR: z.string().default('uploads'),
-    MAX_PHOTO_BYTES: z.coerce.number().int().min(1024).default(8 * megabyte),
+    MAX_PHOTO_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1024)
+      .default(8 * megabyte),
     MAX_TOTAL_PHOTO_BYTES: z.coerce
       .number()
       .int()
@@ -42,6 +50,14 @@ const schema = z
     MAX_PHOTO_COUNT: z.coerce.number().int().min(1).default(200),
     // 照片签名链接有效期（给 <Image> 用）。默认 6 小时。
     FILE_URL_TTL_SECONDS: z.coerce.number().int().min(60).default(21600),
+    // ---------------------------------------------------------------- 抽卷
+    // 三个默认值都来自录题功能的设计确认，改环境变量即可调整，不必改代码。
+    /** 一张卷默认抽多少题。 */
+    DRAW_LIMIT: z.coerce.number().int().min(1).max(100).default(10),
+    /** 最近 N 天出现在卷里的题不再抽，避免孩子反复做到同一题。0 = 不排除。 */
+    DRAW_NO_REPEAT_DAYS: z.coerce.number().int().min(0).max(90).default(7),
+    /** 可用题少于这个数就报「题库不足」，而不是硬凑一张残缺卷。 */
+    DRAW_MIN_QUESTIONS: z.coerce.number().int().min(1).max(100).default(3),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV !== 'production') return;
@@ -68,7 +84,8 @@ const schema = z
       ctx.addIssue({
         code: 'custom',
         path: ['UPLOAD_DIR'],
-        message: '生产环境 UPLOAD_DIR 必须是绝对路径（重新部署不应覆盖上传目录）',
+        message:
+          '生产环境 UPLOAD_DIR 必须是绝对路径（重新部署不应覆盖上传目录）',
       });
   });
 

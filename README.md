@@ -79,8 +79,9 @@ e2e 覆盖：鉴权与跨账号隔离、ETag/428/409 并发、快照重复上行
 
 ## 数据边界
 
-- **课程正文不入库**：课文、题目、听力、口语、周测仍内置在 App 的 `src/content.ts`，随 APK 版本走。
-- **入库的是操作结果**：打卡、练习记录、错题（含照片）、奖励与兑换、设置。
+- **题库入库，课文正文暂留 App**：题目由批量录题网页（`E:\project\study-pad-web`）解析 Excel/Word/Markdown 后写进
+  `questions`；课文正文、口语与习作题干仍内置在 App 的 `src/content.ts`，随 APK 版本走。
+- **入库的是操作结果 + 题库**：打卡、练习记录、错题（含照片）、奖励与兑换、设置，以及题目与卷。
 - **积分是服务端账本**：`study_point_events` 为唯一事实源，`study_state.points` 只是物化余额。
   快照写入若带 `points` / `bonusDates` / `sessions` / `errors` / `redemptions` 一律 400。
 - **录音不上传**，留在设备本地。
@@ -99,11 +100,17 @@ e2e 覆盖：鉴权与跨账号隔离、ETag/428/409 并发、快照重复上行
 | `study_files` | 照片元数据，字节在 `UPLOAD_DIR` |
 | `study_rewards` / `study_redemptions` | 奖励清单与兑换 |
 | `study_point_events` | 积分流水（唯一事实源） |
+| `subjects` | 课程字典（数学/语文/英语），科目从此表取而非硬编码枚举 |
+| `questions` | 题库。业务编号 `math_4_1_0001` = 数学·四年级·上册·第 1 题；`content_hash` 唯一键去重 |
+| `import_batches` | 一次上传 = 一个批次，可整批撤销 |
+| `papers` / `paper_questions` | 抽出来的卷与卷内有序题目；`rule` 存抽卷参数与 seed |
+| `question_files` | 题目图片预留表（本期不接上传） |
 
 ## 目录
 
-`src/auth` 账号与会话，`src/study` 快照/明细/统计/载荷，`src/database` MySQL 池，
-`src/common` 守卫、错误与响应头，`scripts` 建库、迁移、冒烟，`sql` 编号迁移，`test` 单元与端到端。
+`src/auth` 账号与会话，`src/study` 快照/明细/统计/载荷，`src/question` 题库与抽卷，
+`src/database` MySQL 池，`src/common` 守卫、错误与响应头，`scripts` 建库、迁移、冒烟，
+`sql` 编号迁移，`test` 单元与端到端。
 
 ## 已知取舍
 

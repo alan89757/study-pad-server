@@ -56,7 +56,10 @@ const baseOptions = {
 
 test(
   '真实 MySQL：鉴权、快照并发、幂等账本、错题、照片、统计与重启持久化',
-  { timeout: 180000, skip: adminUser ? false : '未配置 .env 数据库账号，先跑 pnpm db:setup' },
+  {
+    timeout: 180000,
+    skip: adminUser ? false : '未配置 .env 数据库账号，先跑 pnpm db:setup',
+  },
   async (t) => {
     const database = 'study_test_' + randomBytes(8).toString('hex');
     const apiKey = randomBytes(24).toString('hex');
@@ -149,7 +152,11 @@ test(
       } catch {
         parsed = text;
       }
-      return { status: response.status, body: parsed, etag: response.headers.get('etag') };
+      return {
+        status: response.status,
+        body: parsed,
+        etag: response.headers.get('etag'),
+      };
     }
 
     // ---------------------------------------------------------------- 鉴权
@@ -172,9 +179,11 @@ test(
       assert.equal(good.body.user.username, adminName);
     });
 
-    const token = (await call('POST', '/auth/login', {
-      body: { username: adminName, password: adminPass },
-    })).body.token;
+    const token = (
+      await call('POST', '/auth/login', {
+        body: { username: adminName, password: adminPass },
+      })
+    ).body.token;
 
     await t.test('无 token 访问业务接口 401', async () => {
       assert.equal((await call('GET', '/snapshot')).status, 401);
@@ -360,12 +369,18 @@ test(
       explanation: '课文按时间顺序写。',
       skill: 'reading',
     };
-    const created = await call('POST', '/errors', { token, body: questionError });
+    const created = await call('POST', '/errors', {
+      token,
+      body: questionError,
+    });
     assert.equal(created.status, 200);
     assert.equal(created.body.created, true);
 
     await t.test('同 id 重复收录只清零连对，不新增行', async () => {
-      const again = await call('POST', '/errors', { token, body: questionError });
+      const again = await call('POST', '/errors', {
+        token,
+        body: questionError,
+      });
       assert.equal(again.body.created, false);
       const list = await call('GET', '/errors', { token });
       assert.equal(list.body.length, 1);
@@ -415,11 +430,7 @@ test(
       const list = await call('GET', '/errors', { token });
       assert.equal(list.body[0].mastered, true);
       assert.equal(list.body[0].correctStreak, 2);
-      assert.equal(
-        list.body[0].pointsTotal,
-        undefined,
-        '错题不应回显积分字段',
-      );
+      assert.equal(list.body[0].pointsTotal, undefined, '错题不应回显积分字段');
       const snapshot = await call('GET', '/snapshot', { token });
       assert.equal(snapshot.body.points, before + 5 + 15);
     });
@@ -475,23 +486,41 @@ test(
       assert.equal(createdPhoto.status, 200);
 
       // 非图片字节（改成 .jpg 文件名也没用）
-      const fake = await upload('p:1700000000000', NOT_IMAGE, 'evil.jpg', 'image/jpeg');
+      const fake = await upload(
+        'p:1700000000000',
+        NOT_IMAGE,
+        'evil.jpg',
+        'image/jpeg',
+      );
       assert.equal(fake.status, 400, '服务端必须嗅探文件头，不能信 MIME');
 
-      const good = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
+      const good = await upload(
+        'p:1700000000000',
+        PNG_1PX,
+        'a.png',
+        'image/png',
+      );
       assert.equal(good.status, 200);
       assert.equal(good.body.mime, 'image/png');
       assert.match(good.body.url, /^\/files\/\d+$/);
 
       // 同字节流重传应复用同一 file 行
-      const reuse = await upload('p:1700000000000', PNG_1PX, 'a.png', 'image/png');
+      const reuse = await upload(
+        'p:1700000000000',
+        PNG_1PX,
+        'a.png',
+        'image/png',
+      );
       assert.equal(reuse.body.fileId, good.body.fileId);
       assert.equal(reuse.body.reused, true);
 
       // 超限（测试进程 MAX_PHOTO_BYTES=4096）
       const huge = await upload(
         'p:1700000000000',
-        Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(9000, 7)]),
+        Buffer.concat([
+          Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+          Buffer.alloc(9000, 7),
+        ]),
         'huge.jpg',
         'image/jpeg',
       );
@@ -524,7 +553,11 @@ test(
       const tampered = signed.body.url.replace(/sig=[a-f0-9]{2}/, 'sig=00');
       assert.equal((await fetch(url + tampered)).status, 401, '改签名必须拒绝');
       const reused = signed.body.url.replace(/files\/(\d+)/, 'files/999999');
-      assert.equal((await fetch(url + reused)).status, 401, '签名不可挪用到别的文件');
+      assert.equal(
+        (await fetch(url + reused)).status,
+        401,
+        '签名不可挪用到别的文件',
+      );
       const expired = signed.body.url.replace(/exp=\d+/, 'exp=1000000000');
       assert.equal((await fetch(url + expired)).status, 401, '过期必须拒绝');
     });
@@ -542,10 +575,14 @@ test(
 
     await t.test('删除错题回收其分数并清理磁盘文件', async () => {
       const before = (await call('GET', '/snapshot', { token })).body.points;
-      const removed = await call('DELETE', '/errors/p:1700000000000', { token });
+      const removed = await call('DELETE', '/errors/p:1700000000000', {
+        token,
+      });
       assert.equal(removed.status, 200);
 
-      const withQuestion = await call('DELETE', '/errors/q:guanchao-q1', { token });
+      const withQuestion = await call('DELETE', '/errors/q:guanchao-q1', {
+        token,
+      });
       assert.equal(withQuestion.status, 200);
       assert.equal(
         withQuestion.body.fileRemoved,
@@ -563,7 +600,12 @@ test(
     await t.test('兑换扣账本、余额不足 409、重复兑换幂等', async () => {
       const rich = await call('POST', '/redemptions', {
         token,
-        body: { id: 'd-1', rewardName: '挑一本喜欢的课外书', cost: 30, date: '2026-12-25' },
+        body: {
+          id: 'd-1',
+          rewardName: '挑一本喜欢的课外书',
+          cost: 30,
+          date: '2026-12-25',
+        },
       });
       assert.equal(rich.status, 200);
       assert.equal(rich.body.deduplicated, false);
@@ -572,13 +614,23 @@ test(
 
       const broke = await call('POST', '/redemptions', {
         token,
-        body: { id: 'd-2', rewardName: '不存在的贵奖励', cost: balance + 1000, date: '2026-12-25' },
+        body: {
+          id: 'd-2',
+          rewardName: '不存在的贵奖励',
+          cost: balance + 1000,
+          date: '2026-12-25',
+        },
       });
       assert.equal(broke.status, 409);
 
       const replay = await call('POST', '/redemptions', {
         token,
-        body: { id: 'd-1', rewardName: '挑一本喜欢的课外书', cost: 30, date: '2026-12-25' },
+        body: {
+          id: 'd-1',
+          rewardName: '挑一本喜欢的课外书',
+          cost: 30,
+          date: '2026-12-25',
+        },
       });
       assert.equal(replay.body.deduplicated, true);
       assert.equal(replay.body.points, balance, '重复兑换不得再扣分');
@@ -612,7 +664,10 @@ test(
 
       const badges = await call('GET', '/badges', { token });
       assert.equal(badges.body.badges.length, 6);
-      assert.equal(badges.body.badges.find((b) => b.id === 'first').earned, true);
+      assert.equal(
+        badges.body.badges.find((b) => b.id === 'first').earned,
+        true,
+      );
       assert.equal(
         badges.body.badges.find((b) => b.id === 'reader').earned,
         false,
@@ -626,10 +681,10 @@ test(
 
     await t.test('第二个账号看不到第一个账号的数据', async () => {
       const conn = await mysql.createConnection({ ...baseOptions, database });
-      await conn.execute('INSERT INTO users (username, password_hash) VALUES (?, ?)', [
-        secondName,
-        await hashPassword(secondPass),
-      ]);
+      await conn.execute(
+        'INSERT INTO users (username, password_hash) VALUES (?, ?)',
+        [secondName, await hashPassword(secondPass)],
+      );
       await conn.end();
 
       const second = (
@@ -661,10 +716,18 @@ test(
       });
       assert.equal(created.status, 200);
       // 用第二个账号自己的身份传自己的错题
-      const photo = await upload('p:other', JPEG_FAKE, 'b.jpg', 'image/jpeg', second);
+      const photo = await upload(
+        'p:other',
+        JPEG_FAKE,
+        'b.jpg',
+        'image/jpeg',
+        second,
+      );
       assert.equal(photo.status, 200, JSON.stringify(photo.body));
       // 用第一个账号的身份去取第二个账号的文件
-      const stolen = await fetch(url + photo.body.url, { headers: json(token) });
+      const stolen = await fetch(url + photo.body.url, {
+        headers: json(token),
+      });
       assert.equal(stolen.status, 404, '不得跨账号读文件');
 
       // 第二个账号的 id 与第一个账号互不影响（相同 id 各自独立）
@@ -673,44 +736,51 @@ test(
         body: { ...questionError },
       });
       assert.equal(sameId.status, 200);
-      assert.equal(sameId.body.created, true, '相同记录 ID 可由不同账号各自使用');
+      assert.equal(
+        sameId.body.created,
+        true,
+        '相同记录 ID 可由不同账号各自使用',
+      );
     });
 
     // ---------------------------------------------------------------- 并发
     // 这两个用例直接锁死行锁修复：没有 FOR UPDATE 时，两个并发请求会读到
     // 同一个 revision，双双通过 If-Match，把彼此的写入静默吞掉。
 
-    await t.test('两个并发 PUT 用同一 ETag：恰好一个成功，另一个 409', async () => {
-      const fresh = await call('GET', '/snapshot', { token });
-      // 带上现有 taskDone：否则空数组会回收任务分、把账本扣成负数而 400。
-      const body = { ...baseSnap(), taskDone: fresh.body.taskDone };
-      const etag = fresh.etag;
-      const results = await Promise.all([
-        call('PUT', '/snapshot', {
-          token,
-          headers: { 'If-Match': etag },
-          body: { ...body, startDate: '2026-01-05' },
-        }),
-        call('PUT', '/snapshot', {
-          token,
-          headers: { 'If-Match': etag },
-          body: { ...body, startDate: '2026-02-06' },
-        }),
-      ]);
-      const codes = results.map((r) => r.status).sort();
-      assert.deepEqual(
-        codes,
-        [200, 409],
-        `期望一个成功一个冲突，实际 ${codes.join(',')}；响应体 ${JSON.stringify(
-          results.map((r) => r.body),
-        )}`,
-      );
-      const after = await call('GET', '/snapshot', { token });
-      assert.ok(
-        ['2026-01-05', '2026-02-06'].includes(after.body.startDate),
-        '落库的应是其中一次写入，而不是混合态',
-      );
-    });
+    await t.test(
+      '两个并发 PUT 用同一 ETag：恰好一个成功，另一个 409',
+      async () => {
+        const fresh = await call('GET', '/snapshot', { token });
+        // 带上现有 taskDone：否则空数组会回收任务分、把账本扣成负数而 400。
+        const body = { ...baseSnap(), taskDone: fresh.body.taskDone };
+        const etag = fresh.etag;
+        const results = await Promise.all([
+          call('PUT', '/snapshot', {
+            token,
+            headers: { 'If-Match': etag },
+            body: { ...body, startDate: '2026-01-05' },
+          }),
+          call('PUT', '/snapshot', {
+            token,
+            headers: { 'If-Match': etag },
+            body: { ...body, startDate: '2026-02-06' },
+          }),
+        ]);
+        const codes = results.map((r) => r.status).sort();
+        assert.deepEqual(
+          codes,
+          [200, 409],
+          `期望一个成功一个冲突，实际 ${codes.join(',')}；响应体 ${JSON.stringify(
+            results.map((r) => r.body),
+          )}`,
+        );
+        const after = await call('GET', '/snapshot', { token });
+        assert.ok(
+          ['2026-01-05', '2026-02-06'].includes(after.body.startDate),
+          '落库的应是其中一次写入，而不是混合态',
+        );
+      },
+    );
 
     await t.test('并发兑换不会双花（余额只会被扣一次）', async () => {
       const snap = await call('GET', '/snapshot', { token });
@@ -737,41 +807,47 @@ test(
       assert.equal(after.body.points, 0, '余额应恰好归零，不能为负或残留');
     });
 
-    await t.test('回收任务分会把余额扣成负数时，返回 400 而不是 500', async () => {
-      const snap = await call('GET', '/snapshot', { token });
-      const balance = snap.body.points;
-      if (balance <= 0) return; // 前序用例已把余额用尽
-      const spent = await call('POST', '/redemptions', {
-        token,
-        body: {
-          id: 'drain-all',
-          rewardName: '花光积分',
-          cost: balance,
-          date: '2026-12-27',
-        },
-      });
-      assert.equal(spent.status, 200);
-      const withTasks = await call('GET', '/snapshot', { token });
-      if (withTasks.body.taskDone.length === 0) return; // 没有可回收的任务分，场景不成立
-      const cleared = await call('PUT', '/snapshot', {
-        token,
-        headers: { 'If-Match': withTasks.etag },
-        body: { ...baseSnap(), taskDone: [] },
-      });
-      assert.equal(
-        cleared.status,
-        400,
-        `回收导致负余额应被明确拒绝，实际 ${cleared.status}：${JSON.stringify(cleared.body)}`,
-      );
-      assert.ok(
-        /为负/.test(String(cleared.body?.message)),
-        '应给出可理解的中文原因',
-      );
-      // 被拒绝后账本与明细必须原样保留
-      const after = await call('GET', '/snapshot', { token });
-      assert.equal(after.body.taskDone.length, withTasks.body.taskDone.length);
-      assert.equal(after.body.points, 0);
-    });
+    await t.test(
+      '回收任务分会把余额扣成负数时，返回 400 而不是 500',
+      async () => {
+        const snap = await call('GET', '/snapshot', { token });
+        const balance = snap.body.points;
+        if (balance <= 0) return; // 前序用例已把余额用尽
+        const spent = await call('POST', '/redemptions', {
+          token,
+          body: {
+            id: 'drain-all',
+            rewardName: '花光积分',
+            cost: balance,
+            date: '2026-12-27',
+          },
+        });
+        assert.equal(spent.status, 200);
+        const withTasks = await call('GET', '/snapshot', { token });
+        if (withTasks.body.taskDone.length === 0) return; // 没有可回收的任务分，场景不成立
+        const cleared = await call('PUT', '/snapshot', {
+          token,
+          headers: { 'If-Match': withTasks.etag },
+          body: { ...baseSnap(), taskDone: [] },
+        });
+        assert.equal(
+          cleared.status,
+          400,
+          `回收导致负余额应被明确拒绝，实际 ${cleared.status}：${JSON.stringify(cleared.body)}`,
+        );
+        assert.ok(
+          /为负/.test(String(cleared.body?.message)),
+          '应给出可理解的中文原因',
+        );
+        // 被拒绝后账本与明细必须原样保留
+        const after = await call('GET', '/snapshot', { token });
+        assert.equal(
+          after.body.taskDone.length,
+          withTasks.body.taskDone.length,
+        );
+        assert.equal(after.body.points, 0);
+      },
+    );
 
     await t.test('GET 的快照原样 PUT 回来必须被接受（读写自洽）', async () => {
       const fresh = await call('GET', '/snapshot', { token });
@@ -799,7 +875,11 @@ test(
         200,
         'GET→PUT 往返不应被自家校验拒绝：' + JSON.stringify(roundTrip.body),
       );
-      assert.equal(roundTrip.body.points, fresh.body.points, '往返不应改变账本');
+      assert.equal(
+        roundTrip.body.points,
+        fresh.body.points,
+        '往返不应改变账本',
+      );
     });
 
     // ---------------------------------------------------------------- 重启持久化
@@ -825,21 +905,647 @@ test(
         output,
         /ERROR \[HttpErrorFilter\] Request failed \((\w+ [^)]+)\): (\S+)/,
         '服务端出现了未预期的 500：' +
-          (output.match(/ERROR \[HttpErrorFilter\].*/g) ?? []).slice(0, 5).join(' | '),
+          (output.match(/ERROR \[HttpErrorFilter\].*/g) ?? [])
+            .slice(0, 5)
+            .join(' | '),
       );
       assert.doesNotMatch(output, /DB_PASSWORD|ADMIN_PASSWORD/i);
     });
 
+    // ---------------------------------------------------------------- 题库
+
+    await t.test('课程字典带数学，且账号有年级册次', async () => {
+      const subjects = await call('GET', '/subjects', { token });
+      assert.equal(subjects.status, 200);
+      assert.deepEqual(
+        subjects.body.items.map((item) => item.code),
+        ['math', 'chinese', 'english'],
+      );
+      const me = await call('GET', '/auth/me', { token });
+      assert.equal(me.status, 200);
+      // 建库时 users 的默认值（四年级上册）。
+      assert.deepEqual([me.body.grade, me.body.volume], [4, 1]);
+      const patched = await call('PATCH', '/auth/me', {
+        token,
+        body: { grade: 5, volume: 2 },
+      });
+      assert.equal(patched.status, 200);
+      assert.deepEqual([patched.body.grade, patched.body.volume], [5, 2]);
+      assert.equal(
+        (await call('PATCH', '/auth/me', { token, body: { grade: 9 } })).status,
+        400,
+      );
+      // 改回来，后面的用例都按四年级上册跑。
+      await call('PATCH', '/auth/me', { token, body: { grade: 4, volume: 1 } });
+    });
+
+    const bank = [
+      {
+        sourceRow: 2,
+        type: 'single',
+        stem: '一个长方形长 8 厘米、宽 5 厘米，它的周长是（　　）厘米。',
+        options: [
+          { key: 'A', text: '13' },
+          { key: 'B', text: '26' },
+          { key: 'C', text: '40' },
+        ],
+        answer: { letters: ['B'] },
+        answerRaw: 'B',
+        explanation: '周长 =（8+5）×2 = 26。',
+      },
+      {
+        sourceRow: 3,
+        type: 'judge',
+        stem: '周长相等的两个长方形，面积也一定相等。',
+        answer: { correct: false },
+        answerRaw: '错',
+        explanation: '8+5 与 7+6 周长都是 26，面积 40 与 42 不同。',
+      },
+      {
+        sourceRow: 4,
+        type: 'fill',
+        stem: '3.5 千米 =（  ）米；5000 克 =（　）千克。',
+        answer: { blanks: ['3500', '5'] },
+        answerRaw: '3500|5',
+        explanation: '1 千米 = 1000 米。',
+      },
+      {
+        sourceRow: 5,
+        type: 'essay',
+        stem: '一块长方形菜地，长 12 米、宽 8 米，四周围篱笆，篱笆长多少米？',
+        answer: null,
+        answerRaw: '略',
+        explanation: '（12+8）×2 = 40（米）。',
+      },
+    ];
+
+    let imported;
+    let overwriteBatch = 0;
+    await t.test('批量导入按册内顺序发号 math_4_1_0001…', async () => {
+      imported = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: '四年级上册数学.xlsx', kind: 'xlsx' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          unit: '周长',
+          knowledge: '长方形周长',
+          onDuplicate: 'skip',
+          questions: bank,
+        },
+      });
+      assert.equal(imported.status, 200, JSON.stringify(imported.body));
+      assert.equal(imported.body.inserted, 4);
+      assert.deepEqual(
+        imported.body.items.map((item) => item.code),
+        ['math_4_1_0001', 'math_4_1_0002', 'math_4_1_0003', 'math_4_1_0004'],
+      );
+      assert.ok(imported.body.batchId > 0);
+    });
+
+    await t.test('再导同一文件默认跳过；overwrite 才更新', async () => {
+      const again = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: 'again.xlsx', kind: 'xlsx' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          unit: '周长',
+          knowledge: '长方形周长',
+          onDuplicate: 'skip',
+          questions: bank,
+        },
+      });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.inserted, 0);
+      assert.equal(again.body.skipped, 4, '四道题全部判重复');
+      assert.match(again.body.items[0].reason, /与已有题目 math_4_1_0001 重复/);
+
+      const overwrite = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: 'overwrite.xlsx', kind: 'xlsx' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          unit: '面积',
+          onDuplicate: 'overwrite',
+          questions: bank,
+        },
+      });
+      assert.equal(overwrite.body.updated, 4);
+      assert.equal(overwrite.body.inserted, 0, '覆盖不得新增第二道题');
+      overwriteBatch = overwrite.body.batchId;
+      const one = await call('GET', '/questions/math_4_1_0001', { token });
+      assert.equal(one.body.unit, '面积', '覆盖要落到原编号上');
+    });
+
+    await t.test('空括号写法不同也算同一道题（指纹归一）', async () => {
+      const twin = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: 'twin.docx', kind: 'docx' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          unit: '周长',
+          questions: [
+            {
+              // 与第 1 题只差括号写法（____）和答案里的多余空格。
+              sourceRow: 9,
+              type: 'single',
+              stem: '一个长方形长 8 厘米、宽 5 厘米，它的周长是____厘米。',
+              options: [
+                { key: 'A', text: '13' },
+                { key: 'B', text: ' 26 ' },
+                { key: 'C', text: '40' },
+              ],
+              answer: { letters: ['B'] },
+            },
+          ],
+        },
+      });
+      assert.equal(twin.status, 200);
+      assert.equal(twin.body.skipped, 1, '括号写法差异不得骗过去重');
+      assert.equal(twin.body.inserted, 0);
+    });
+
+    await t.test('结构非法的题一律 400，且错误指回字段', async () => {
+      const bad = [
+        [
+          {
+            type: 'single',
+            stem: '1+1=?',
+            options: [
+              { key: 'A', text: '1' },
+              { key: 'B', text: '2' },
+            ],
+            answer: { letters: ['A', 'B'] },
+          },
+          '单选题给两个字母',
+        ],
+        [
+          {
+            type: 'single',
+            stem: '1+1=?',
+            options: [
+              { key: 'A', text: '1' },
+              { key: 'B', text: '2' },
+            ],
+            answer: { letters: ['D'] },
+          },
+          '答案字母超出选项',
+        ],
+        [
+          {
+            type: 'judge',
+            stem: '对吗',
+            options: [
+              { key: 'A', text: '对' },
+              { key: 'B', text: '错' },
+            ],
+            answer: { correct: true },
+          },
+          '判断题不该带选项',
+        ],
+        [
+          {
+            type: 'single',
+            stem: '对吗',
+            options: [
+              { key: 'A', text: '1' },
+              { key: 'B', text: '2' },
+            ],
+            answer: { correct: true },
+          },
+          '选择题答案不是字母',
+        ],
+        [
+          { type: 'fill', stem: '填空（　）', answer: { blanks: [''] } },
+          '填空答案段全空',
+        ],
+      ];
+      for (const [question, label] of bad) {
+        const response = await call('POST', '/questions/import', {
+          token,
+          body: {
+            source: { filename: 'bad.xlsx', kind: 'xlsx' },
+            course: 'math',
+            grade: 4,
+            volume: 1,
+            questions: [question],
+          },
+        });
+        assert.equal(response.status, 400, `${label} 必须被拒`);
+      }
+      // 未知题型
+      assert.equal(
+        (
+          await call('POST', '/questions/import', {
+            token,
+            body: {
+              source: { filename: 'bad2.xlsx', kind: 'xlsx' },
+              course: 'math',
+              grade: 4,
+              volume: 1,
+              questions: [
+                { type: '不定项选择题', stem: 'x', answer: { letters: ['A'] } },
+              ],
+            },
+          })
+        ).status,
+        400,
+      );
+      // 未知键（strict）
+      assert.equal(
+        (
+          await call('POST', '/questions/import', {
+            token,
+            body: {
+              source: { filename: 'x.xlsx', kind: 'xlsx' },
+              course: 'math',
+              grade: 4,
+              volume: 1,
+              questions: [
+                { type: 'fill', stem: 'x', answer: { blanks: ['1'] }, 难度: 3 },
+              ],
+            },
+          })
+        ).status,
+        400,
+      );
+    });
+
+    await t.test('列表筛选：课程/单元/题型/关键词/批次', async () => {
+      const scoped = await call(
+        'GET',
+        '/questions?course=math&grade=4&volume=1',
+        { token },
+      );
+      assert.equal(scoped.status, 200);
+      assert.equal(scoped.body.total, 4);
+      assert.equal(
+        (await call('GET', '/questions?type=judge', { token })).body.total,
+        1,
+      );
+      assert.equal(
+        (await call('GET', '/questions?q=篱笆', { token })).body.total,
+        1,
+        '关键词只命中题干含该词的那道',
+      );
+      assert.equal(
+        (await call('GET', '/questions?unit=不存在', { token })).body.total,
+        0,
+      );
+      const batches = await call('GET', '/import-batches', { token });
+      assert.ok(batches.body.items.length >= 3, '前面每次导入都留了批次');
+      const byBatch = await call(
+        'GET',
+        `/questions?batchId=${overwriteBatch}`,
+        { token },
+      );
+      assert.equal(
+        byBatch.body.total,
+        4,
+        '覆盖导入把 4 题的批次归属挪到了新批次',
+      );
+      assert.equal(
+        (
+          await call('GET', `/questions?batchId=${imported.body.batchId}`, {
+            token,
+          })
+        ).body.total,
+        0,
+        '被覆盖后原批次不再持有这些题',
+      );
+      const facets = await call(
+        'GET',
+        '/questions/facets?course=math&grade=4&volume=1',
+        { token },
+      );
+      assert.equal(facets.status, 200);
+      assert.ok(facets.body.units.some((item) => item.unit === '面积'));
+    });
+
+    await t.test('编辑：可改题干答案，不可改课程年级册次', async () => {
+      const ok = await call('PATCH', '/questions/math_4_1_0002', {
+        token,
+        body: {
+          stem: '周长相等的两个长方形，面积一定相等吗？',
+          answer: { correct: false },
+        },
+      });
+      assert.equal(ok.status, 200);
+      assert.match(ok.body.stem, /一定相等吗/);
+      assert.equal(ok.body.code, 'math_4_1_0002', '编号不随内容变');
+      for (const body of [{ course: 'chinese' }, { grade: 5 }, { volume: 2 }]) {
+        const rejected = await call('PATCH', '/questions/math_4_1_0002', {
+          token,
+          body,
+        });
+        assert.equal(rejected.status, 400, `${Object.keys(body)[0]} 不该能改`);
+      }
+      // 改成多选但不给选项 → 结构校验拦住，不能撞数据库 CHECK 变 500。
+      assert.equal(
+        (
+          await call('PATCH', '/questions/math_4_1_0002', {
+            token,
+            body: { type: 'multi' },
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await call('PATCH', '/questions/nope_4_1_0001', {
+            token,
+            body: { stem: 'x' },
+          })
+        ).status,
+        404,
+      );
+    });
+
+    let drawn;
+    await t.test('抽卷落库、同日幂等、答题视图不下发答案', async () => {
+      drawn = await call('POST', '/papers/draw', {
+        token,
+        body: { course: 'math', grade: 4, volume: 1 },
+      });
+      assert.equal(drawn.status, 200, JSON.stringify(drawn.body));
+      assert.equal(drawn.body.reused, false);
+      assert.equal(drawn.body.paper.code, 'math_4_1_p1');
+      assert.equal(drawn.body.items.length, 4, '库存只有 4 题，出满即可');
+      const types = drawn.body.items.map((item) => item.type).sort();
+      assert.deepEqual(types, ['essay', 'fill', 'judge', 'single']);
+      // 管理视图带答案
+      assert.ok(drawn.body.items[0].answer !== undefined);
+
+      const second = await call('POST', '/papers/draw', {
+        token,
+        body: { course: 'math', grade: 4, volume: 1 },
+      });
+      assert.equal(second.body.reused, true, '同一天再点必须返回同一张卷');
+      assert.equal(second.body.paper.code, 'math_4_1_p1');
+
+      const answerView = await call('GET', '/papers/math_4_1_p1', { token });
+      assert.equal(answerView.status, 200);
+      for (const item of answerView.body.items) {
+        assert.equal(item.answer, undefined, '答题视图不得下发答案');
+        assert.equal(item.explanation, undefined, '答题视图不得下发解析');
+        assert.equal(item.audioScript, undefined);
+        assert.ok(item.stem, '题面还是要给的');
+      }
+      const manage = await call('GET', '/papers/math_4_1_p1?view=manage', {
+        token,
+      });
+      assert.ok(manage.body.items.every((item) => item.answer !== undefined));
+
+      const forced = await call('POST', '/papers/draw', {
+        token,
+        body: { course: 'math', grade: 4, volume: 1, redraw: true },
+      });
+      assert.equal(forced.body.reused, false, 'redraw 要抽新卷');
+      assert.equal(forced.body.paper.code, 'math_4_1_p2');
+      const list = await call('GET', '/papers?course=math', { token });
+      assert.equal(list.body.total, 2);
+      assert.equal(
+        list.body.items.find((item) => item.code === 'math_4_1_p1').status,
+        'void',
+        'redraw 作废旧卷而不是删除',
+      );
+      assert.equal(
+        (await call('DELETE', '/papers/math_4_1_p2', { token })).status,
+        200,
+      );
+      assert.equal(
+        (await call('GET', '/papers/math_4_1_p2', { token })).body.paper.status,
+        'void',
+      );
+    });
+
+    await t.test('题不足时抽卷报「题库不足」而不是硬凑', async () => {
+      const empty = await call('POST', '/papers/draw', {
+        token,
+        body: { course: 'math', grade: 6, volume: 2 },
+      });
+      assert.equal(empty.status, 400);
+      assert.match(empty.body.message, /题库不足/);
+    });
+
+    await t.test('软删的题不再出现在 active 列表也不再被抽到', async () => {
+      const removed = await call('DELETE', '/questions/math_4_1_0004', {
+        token,
+      });
+      assert.equal(removed.status, 200);
+      assert.equal(removed.body.mode, 'archived');
+      assert.equal(
+        (await call('GET', '/questions?status=active', { token })).body.total,
+        3,
+      );
+      assert.equal(
+        (await call('GET', '/questions?status=archived', { token })).body.total,
+        1,
+      );
+      // 已进过 p1 这张卷，物理删除必须被拒。
+      const refused = await call(
+        'DELETE',
+        '/questions/math_4_1_0001?hard=true',
+        { token },
+      );
+      assert.equal(refused.status, 409, '进过卷的题不许物理删除');
+      // 从没进过卷的题可以彻底删。
+      const scratch = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: 'scratch.md', kind: 'markdown' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          questions: [
+            { type: 'fill', stem: '临时题（　）', answer: { blanks: ['1'] } },
+          ],
+        },
+      });
+      const scratchCode = scratch.body.items[0].code;
+      const hard = await call('DELETE', `/questions/${scratchCode}?hard=true`, {
+        token,
+      });
+      assert.equal(hard.body.mode, 'deleted');
+      assert.equal(
+        (await call('GET', `/questions/${scratchCode}`, { token })).status,
+        404,
+      );
+      // 批量删除逐条给结论
+      const many = await call('POST', '/questions/delete', {
+        token,
+        body: { codes: [scratchCode, 'math_4_1_0001'] },
+      });
+      assert.equal(many.status, 200);
+      assert.equal(many.body.refused.length, 1, '不存在的题进 refused');
+      assert.deepEqual(many.body.archived, ['math_4_1_0001']);
+    });
+
+    await t.test('整批撤销：只软删该批次创建的题', async () => {
+      const extra = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: '第三单元 面积.xlsx', kind: 'xlsx' },
+          course: 'math',
+          grade: 4,
+          volume: 1,
+          unit: '面积',
+          questions: [
+            {
+              type: 'single',
+              stem: '边长 4 厘米的正方形，面积是（　　）平方厘米。',
+              options: [
+                { key: 'A', text: '8' },
+                { key: 'B', text: '16' },
+                { key: 'C', text: '4' },
+              ],
+              answer: { letters: ['B'] },
+            },
+            {
+              type: 'single',
+              stem: '一个长方形长 6 厘米、宽 3 厘米，面积是（　　）平方厘米。',
+              options: [
+                { key: 'A', text: '9' },
+                { key: 'B', text: '18' },
+                { key: 'C', text: '81' },
+              ],
+              answer: { letters: ['B'] },
+            },
+          ],
+        },
+      });
+      assert.equal(extra.body.inserted, 2);
+      const batchId = extra.body.batchId;
+      assert.equal(
+        (
+          await call('GET', `/questions?batchId=${batchId}&status=active`, {
+            token,
+          })
+        ).body.total,
+        2,
+      );
+      const before = (await call('GET', '/questions?status=active', { token }))
+        .body.total;
+      const dropped = await call('DELETE', `/import-batches/${batchId}`, {
+        token,
+      });
+      assert.equal(dropped.status, 200);
+      assert.equal(dropped.body.archived, 2);
+      assert.equal(
+        (await call('GET', '/questions?status=active', { token })).body.total,
+        before - 2,
+      );
+      // 撤销后再抽卷只能拿到没被撤的题；作废/软删都不能让历史卷残缺。
+      const detail = await call('GET', '/papers/math_4_1_p1?view=manage', {
+        token,
+      });
+      assert.equal(detail.body.items.length, 4, '历史卷仍完整显示');
+      assert.equal(
+        (await call('DELETE', '/import-batches/999999', { token })).status,
+        404,
+      );
+    });
+
+    await t.test('数学错题可以上行并挂住题源编号', async () => {
+      const created = await call('POST', '/errors', {
+        token,
+        body: {
+          id: 'q:math-1',
+          kind: 'question',
+          subject: 'math',
+          questionCode: 'math_4_1_0002',
+          unit: '周长',
+          skill: 'reading',
+          questionKind: 'choice',
+          prompt: '周长相等的两个长方形，面积一定相等吗？',
+          options: ['对', '错'],
+          answerIndex: 1,
+          explanation: '不一定。',
+        },
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.body));
+      const listed = await call('GET', '/errors?subject=math', { token });
+      assert.equal(listed.status, 200);
+      assert.equal(listed.body.length, 1);
+      assert.equal(listed.body[0].subject, 'math');
+      assert.equal(listed.body[0].questionCode, 'math_4_1_0002');
+      // 指向不存在的题号时降级为空，而不是把错题写不进去。
+      const dangling = await call('POST', '/errors', {
+        token,
+        body: {
+          id: 'q:math-2',
+          kind: 'question',
+          subject: 'math',
+          questionCode: 'math_4_1_9999',
+          skill: 'reading',
+          questionKind: 'fill',
+          prompt: 'x',
+          acceptable: ['1'],
+          explanation: '',
+        },
+      });
+      assert.equal(dangling.status, 200);
+      const second = await call('GET', '/errors', { token });
+      assert.equal(
+        second.body.find((item) => item.id === 'q:math-2').questionCode,
+        undefined,
+      );
+      // 练习记录也能记数学了
+      const session = await call('POST', '/sessions/batch', {
+        token,
+        body: {
+          sessions: [
+            {
+              id: 's:math-1',
+              date: '2026-12-23',
+              contentId: 'math_4_1_p1',
+              title: '数学 四年级上册 第 1 卷',
+              subject: 'math',
+              skill: 'quiz',
+              correct: 3,
+              total: 4,
+              createdAt: 1766000000000,
+            },
+          ],
+        },
+      });
+      assert.equal(session.status, 200, JSON.stringify(session.body));
+      assert.equal(session.body.inserted, 1);
+    });
+
+    await t.test('题库用例全程没有把错误吞成 500', () => {
+      assert.doesNotMatch(
+        output,
+        /ERROR \[HttpErrorFilter\] Request failed \((\w+ [^)]+)\): (\S+)/,
+        '服务端出现了未预期的 500：' +
+          (output.match(/ERROR \[HttpErrorFilter\].*/g) ?? [])
+            .slice(0, 5)
+            .join(' | '),
+      );
+    });
+
     // ---------------------------------------------------------------- 迁移器
 
-    await t.test('迁移重复执行不报错、不改数据；改动历史迁移被拦住', async () => {
-      const rerun = await migrate({ ...baseOptions, database });
-      assert.equal(rerun.applied, false, '第二次执行不应再应用任何迁移');
-      const conn = await mysql.createConnection({ ...baseOptions, database });
-      const [rows] = await conn.execute('SELECT COUNT(*) AS n FROM study_point_events');
-      assert.ok(Number(rows[0].n) > 0, '账本在重跑迁移后保持不变');
-      await conn.end();
-    });
+    await t.test(
+      '迁移重复执行不报错、不改数据；改动历史迁移被拦住',
+      async () => {
+        const rerun = await migrate({ ...baseOptions, database });
+        assert.equal(rerun.applied, false, '第二次执行不应再应用任何迁移');
+        const conn = await mysql.createConnection({ ...baseOptions, database });
+        const [rows] = await conn.execute(
+          'SELECT COUNT(*) AS n FROM study_point_events',
+        );
+        assert.ok(Number(rows[0].n) > 0, '账本在重跑迁移后保持不变');
+        await conn.end();
+      },
+    );
 
     // 失败时便于定位：输出服务端日志尾部（含被过滤器收敛成 500 的真实错误码）。
     t.diagnostic('server log tail:\n' + output.slice(-4000));

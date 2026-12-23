@@ -94,11 +94,44 @@ export class AuthService implements OnModuleInit {
 
   async me(userId: number) {
     const [rows] = await this.db.pool.execute<
-      (RowDataPacket & { id: number; username: string })[]
-    >('SELECT id, username FROM users WHERE id = ?', [userId]);
+      (RowDataPacket & {
+        id: number;
+        username: string;
+        grade: number;
+        volume: number;
+      })[]
+    >('SELECT id, username, grade, volume FROM users WHERE id = ?', [userId]);
     const user = rows[0];
     if (!user) throw new UnauthorizedException('登录已过期，请重新登录');
-    return { id: user.id, username: user.username };
+    return {
+      id: user.id,
+      username: user.username,
+      // 年级册次是录题与抽卷的默认作用域；老客户端忽略多余字段即可。
+      grade: user.grade,
+      volume: user.volume,
+    };
+  }
+
+  /** 改年级/册次（四年级上册 → 四年级下册）。 */
+  async updateProfile(
+    userId: number,
+    input: { grade?: number; volume?: number },
+  ) {
+    const sets: string[] = [];
+    const params: number[] = [];
+    if (input.grade !== undefined) {
+      sets.push('grade = ?');
+      params.push(input.grade);
+    }
+    if (input.volume !== undefined) {
+      sets.push('volume = ?');
+      params.push(input.volume);
+    }
+    await this.db.pool.execute(
+      `UPDATE users SET ${sets.join(', ')} WHERE id = ?`,
+      [...params, userId],
+    );
+    return this.me(userId);
   }
 
   /** 会话撤销；Bearer 校验统一由 SessionGuard 负责。 */

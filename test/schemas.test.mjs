@@ -100,7 +100,11 @@ test('快照拒绝非本地日的 date 与缺毫秒的时间', () => {
     parseSnapshot({
       ...baseSnapshot(),
       taskDone: [
-        { date: '2026-13-01', taskKey: 'a', completedAt: '2026-12-21T09:15:29.477Z' },
+        {
+          date: '2026-13-01',
+          taskKey: 'a',
+          completedAt: '2026-12-21T09:15:29.477Z',
+        },
       ],
     }),
   );
@@ -108,7 +112,11 @@ test('快照拒绝非本地日的 date 与缺毫秒的时间', () => {
     parseSnapshot({
       ...baseSnapshot(),
       taskDone: [
-        { date: '2026-12-21', taskKey: 'a', completedAt: '2026-12-21T09:15:29Z' },
+        {
+          date: '2026-12-21',
+          taskKey: 'a',
+          completedAt: '2026-12-21T09:15:29Z',
+        },
       ],
     }),
   );
@@ -138,18 +146,36 @@ test('题目错题可创建（回归：intersection + strict 曾把共有键判�
 });
 
 test('选择题缺选项、缺 skill、缺 questionKind 都被拒', () => {
-  assert.throws(() => errorCreateSchema.parse({ ...validQuestion, options: undefined }));
-  assert.throws(() => errorCreateSchema.parse({ ...validQuestion, skill: undefined }));
-  assert.throws(() => errorCreateSchema.parse({ ...validQuestion, questionKind: undefined }));
+  assert.throws(() =>
+    errorCreateSchema.parse({ ...validQuestion, options: undefined }),
+  );
+  assert.throws(() =>
+    errorCreateSchema.parse({ ...validQuestion, skill: undefined }),
+  );
+  assert.throws(() =>
+    errorCreateSchema.parse({ ...validQuestion, questionKind: undefined }),
+  );
 });
 
 test('拍照错题只接受元数据，不接受题目字段', () => {
-  const photo = {
-    id: 'p:1700000000000',
-    kind: 'photo',
-    subject: 'math',
-  };
-  assert.throws(() => errorCreateSchema.parse(photo), undefined, 'subject 必须是 chinese/english');
+  // math 自 sql/003 起是合法科目（题库上线后数学错题要能上行）。
+  assert.doesNotThrow(() =>
+    errorCreateSchema.parse({
+      id: 'p:1700000000000',
+      kind: 'photo',
+      subject: 'math',
+    }),
+  );
+  assert.throws(
+    () =>
+      errorCreateSchema.parse({
+        id: 'p:1700000000000',
+        kind: 'photo',
+        subject: 'physics',
+      }),
+    undefined,
+    'subject 只能是 chinese/english/math',
+  );
   assert.doesNotThrow(() =>
     errorCreateSchema.parse({
       id: 'p:1700000000000',
@@ -225,5 +251,7 @@ test('sessions 批量载荷限定枚举与长度', () => {
   assert.throws(() =>
     sessionsBatchSchema.parse({ sessions: [{ ...session, skill: 'cooking' }] }),
   );
-  assert.throws(() => sessionsBatchSchema.parse({ sessions: [session], extra: 1 }));
+  assert.throws(() =>
+    sessionsBatchSchema.parse({ sessions: [session], extra: 1 }),
+  );
 });

@@ -24,7 +24,7 @@ type Conn = Awaited<ReturnType<DatabaseService['pool']['getConnection']>>;
 interface ErrorRow extends RowDataPacket {
   id: string;
   kind: 'photo' | 'question';
-  subject: 'chinese' | 'english';
+  subject: 'chinese' | 'english' | 'math';
   unit: string;
   cause: string;
   source_label: string;
@@ -65,7 +65,12 @@ export function sniffImage(buffer: Buffer): {
   width?: number;
   height?: number;
 } | null {
-  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff)
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  )
     return { mime: 'image/jpeg', ...jpegSize(buffer) };
   if (
     buffer.length >= 8 &&
@@ -99,7 +104,11 @@ function jpegSize(buffer: Buffer): { width?: number; height?: number } {
       }
       const marker = buffer[offset + 1];
       const length = buffer.readUInt16BE(offset + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        ![0xc4, 0xc8, 0xcc].includes(marker)
+      )
         return {
           height: buffer.readUInt16BE(offset + 5),
           width: buffer.readUInt16BE(offset + 7),
@@ -142,6 +151,9 @@ export class ErrorsService {
       id: row.id,
       kind: row.kind,
       subject: row.subject,
+      /** 命中标题库时的业务编号（math_4_1_0001）；拍照录题或历史数据为空。 */
+      questionCode:
+        (row as { question_code?: string | null }).question_code ?? undefined,
       unit: row.unit,
       cause: row.cause,
       sourceLabel: row.source_label,
@@ -173,10 +185,7 @@ export class ErrorsService {
   async requireOwnership(userId: number, id: string) {
     const [rows] = await this.db.pool.execute<
       (RowDataPacket & { id: string })[]
-    >('SELECT id FROM study_errors WHERE user_id = ? AND id = ?', [
-      userId,
-      id,
-    ]);
+    >('SELECT id FROM study_errors WHERE user_id = ? AND id = ?', [userId, id]);
     if (rows.length === 0) throw new NotFoundException('错题不存在');
   }
 
@@ -209,12 +218,10 @@ export class ErrorsService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [existing] = await conn.execute<
-        (RowDataPacket & { id: string })[]
-      >('SELECT id FROM study_errors WHERE user_id = ? AND id = ?', [
-        userId,
-        input.id,
-      ]);
+      const [existing] = await conn.execute<(RowDataPacket & { id: string })[]>(
+        'SELECT id FROM study_errors WHERE user_id = ? AND id = ?',
+        [userId, input.id],
+      );
       if (existing.length > 0) {
         await conn.execute(
           `UPDATE study_errors
@@ -227,18 +234,28 @@ export class ErrorsService {
         return { created: false, id: input.id };
       }
       const isQuestion = input.kind === 'question';
+      // question_code 有外键，指向不存在的题会撞约束；这里当作「没有题源」静默降级，
+      // 因为错题本身是孩子的学习记录，不能因为一个可选的链接字段而写不进去。
+      let questionCode: string | null = input.questionCode ?? null;
+      if (questionCode) {
+        const [linked] = await conn.execute<
+          (RowDataPacket & { code: string })[]
+        >('SELECT code FROM questions WHERE code = ?', [questionCode]);
+        if (linked.length === 0) questionCode = null;
+      }
       const [result] = await conn.execute<ResultSetHeader>(
         `INSERT INTO study_errors
-           (user_id, id, kind, subject, unit, cause, source_label, note,
+           (user_id, id, kind, subject, question_code, unit, cause, source_label, note,
             created_at, updated_at,
             question_kind, prompt, options, answer_index, acceptable,
             explanation, context, audio_script, skill)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           userId,
           input.id,
           input.kind,
           input.subject,
+          questionCode,
           input.unit,
           input.cause ?? '待分析',
           input.sourceLabel,
@@ -342,7 +359,9 @@ export class ErrorsService {
             (RowDataPacket & { stored_name: string })[]
           >('SELECT stored_name FROM study_files WHERE id = ?', [fileId]);
           if (files.length > 0) {
-            await conn.execute('DELETE FROM study_files WHERE id = ?', [fileId]);
+            await conn.execute('DELETE FROM study_files WHERE id = ?', [
+              fileId,
+            ]);
             fileRemoved = true;
             await this.unlink(files[0].stored_name);
           }
@@ -368,12 +387,10 @@ export class ErrorsService {
     const conn = await this.db.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [rows] = await conn.execute<
-        (RowDataPacket & { id: string })[]
-      >('SELECT id FROM study_errors WHERE user_id = ? AND id = ?', [
-        userId,
-        errorId,
-      ]);
+      const [rows] = await conn.execute<(RowDataPacket & { id: string })[]>(
+        'SELECT id FROM study_errors WHERE user_id = ? AND id = ?',
+        [userId, errorId],
+      );
       if (rows.length === 0) {
         await conn.rollback();
         throw new NotFoundException('错题不存在');
@@ -473,10 +490,10 @@ export class ErrorsService {
       [userId],
     );
     const total = Number(rows[0]?.total ?? 0);
-    await conn.execute(
-      'UPDATE study_state SET points = ? WHERE user_id = ?',
-      [total, userId],
-    );
+    await conn.execute('UPDATE study_state SET points = ? WHERE user_id = ?', [
+      total,
+      userId,
+    ]);
     return total;
   }
 
@@ -510,7 +527,12 @@ export class ErrorsService {
       }
 
       const sha256 = createHash('sha256').update(buffer).digest('hex');
-      const extension = kind.mime === 'image/jpeg' ? 'jpg' : kind.mime === 'image/png' ? 'png' : 'webp';
+      const extension =
+        kind.mime === 'image/jpeg'
+          ? 'jpg'
+          : kind.mime === 'image/png'
+            ? 'png'
+            : 'webp';
       const [existing] = await conn.execute<
         (RowDataPacket & { id: number; stored_name: string })[]
       >(
@@ -533,7 +555,15 @@ export class ErrorsService {
         const [result] = await conn.execute<ResultSetHeader>(
           `INSERT INTO study_files (user_id, sha256, stored_name, mime, bytes, width, height)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [userId, sha256, storedName, kind.mime, buffer.length, kind.width ?? null, kind.height ?? null],
+          [
+            userId,
+            sha256,
+            storedName,
+            kind.mime,
+            buffer.length,
+            kind.width ?? null,
+            kind.height ?? null,
+          ],
         );
         fileId = Number(result.insertId);
       }
@@ -624,7 +654,12 @@ export class ErrorsService {
     const absolute = this.absolutePath(row.stored_name);
     try {
       const info = await stat(absolute);
-      return { path: absolute, mime: row.mime, bytes: info.size, sha256: row.sha256 };
+      return {
+        path: absolute,
+        mime: row.mime,
+        bytes: info.size,
+        sha256: row.sha256,
+      };
     } catch {
       throw new NotFoundException('文件已不在磁盘上');
     }
@@ -650,7 +685,9 @@ export class ErrorsService {
 
   private async writeStored(storedName: string, buffer: Buffer) {
     const absolute = this.absolutePath(storedName);
-    await mkdir(absolute.slice(0, absolute.lastIndexOf('/')), { recursive: true });
+    await mkdir(absolute.slice(0, absolute.lastIndexOf('/')), {
+      recursive: true,
+    });
     await writeFile(absolute, buffer);
   }
 

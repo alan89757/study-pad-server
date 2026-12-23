@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  Patch,
   Post,
   Req,
   UseGuards,
@@ -16,7 +17,7 @@ import {
 import type { Request } from 'express';
 import { currentUserId, SessionGuard } from '../common/http.js';
 import { validate } from '../common/validate.js';
-import { loginSchema } from '../study/schemas.js';
+import { loginSchema, profilePatchSchema } from '../study/schemas.js';
 import { AuthService } from './auth.service.js';
 
 @ApiTags('账号')
@@ -36,9 +37,19 @@ export class AuthController {
   @UseGuards(SessionGuard)
   @Get('me')
   @ApiBearerAuth()
-  @ApiOperation({ summary: '读取当前登录账号' })
+  @ApiOperation({ summary: '读取当前登录账号（含年级与上下册）' })
   me(@Req() request: Request) {
     return this.auth.me(currentUserId(request));
+  }
+
+  @UseGuards(SessionGuard)
+  @Patch('me')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: '修改当前账号的年级 / 上下册' })
+  patchMe(@Req() request: Request, @Body() body: unknown) {
+    const userId = currentUserId(request);
+    return this.auth.updateProfile(userId, validate(profilePatchSchema, body));
   }
 
   @UseGuards(SessionGuard)
