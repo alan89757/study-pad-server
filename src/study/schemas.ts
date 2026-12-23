@@ -206,7 +206,8 @@ export const errorCreateSchema = z
     explanation: z.string().max(4000).optional(),
     context: z.string().max(4000).optional(),
     audioScript: z.string().max(4000).optional(),
-    skill: z.enum(['reading', 'listening']).optional(),
+    /** practice = 数学练习错题，既不是阅读也不是听力（sql/004 已放开该列）。 */
+    skill: z.enum(['reading', 'listening', 'practice']).optional(),
     /** 设备本地文件路径，仅用于回溯，云端不读。 */
     localUri: z.string().max(500).optional(),
   })
@@ -229,7 +230,7 @@ export const errorCreateSchema = z
         ctx.addIssue({
           code: 'custom',
           path: ['skill'],
-          message: '题目错题必须指明 reading 或 listening',
+          message: '题目错题必须指明 reading / listening / practice',
         });
       if (value.questionKind === 'choice' && !value.options?.length)
         ctx.addIssue({

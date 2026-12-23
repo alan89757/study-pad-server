@@ -24,6 +24,7 @@ import { PapersService } from './papers.service.js';
 import { QuestionsService } from './questions.service.js';
 import {
   paperDrawSchema,
+  paperSubmitSchema,
   questionDeleteSchema,
   questionImportSchema,
   questionPatchSchema,
@@ -211,11 +212,26 @@ export class QuestionController {
   @HttpCode(200)
   @ApiOperation({
     summary:
-      '抽一卷并落库；同一天同一册次默认幂等返回已有卷（reused:true），redraw=true 先作废旧卷',
+      '抽一卷并落库（响应是答题视图，不含答案与解析）；同一天同一册次默认幂等返回已有卷（reused:true），redraw=true 先作废旧卷',
   })
   async draw(@Req() request: Request, @Body() body: unknown) {
     const userId = currentUserId(request);
     return this.papers.draw(userId, validate(paperDrawSchema, body));
+  }
+
+  @Post('papers/:code/submit')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      '交卷：服务端按题库答案判分并落库，返回逐题对错、正确答案与解析；一张卷只有一份成绩，重复提交原样返回',
+  })
+  async submitPaper(
+    @Req() request: Request,
+    @Param('code') code: string,
+    @Body() body: unknown,
+  ) {
+    const userId = currentUserId(request);
+    return this.papers.submit(userId, code, validate(paperSubmitSchema, body));
   }
 
   @Get('papers')

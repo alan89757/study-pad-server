@@ -351,6 +351,179 @@ export interface DrawCandidate {
   type: QuestionType;
 }
 
+// ---------------------------------------------------------------------------
+// 服务端判分（App 交卷）
+//
+// 判分放在服务端不是为了防作弊，而是因为答题视图根本不下发答案
+// （见 papers.service.ts 的 ANSWER_FIELDS）——两端都拿不到答案时，
+// 只有这里能算出对错。因此这些函数必须是纯函数，好让单测逐条钉住口径。
+// ---------------------------------------------------------------------------
+
+/** App 上报的作答。与入库的 answer 不同：填空题交的是孩子输入的原始文本。 */
+export interface GivenAnswer {
+  letters?: string[];
+  correct?: boolean;
+  text?: string;
+}
+
+export interface GradeOutcome {
+  /**
+   * false = 题库里这道题没有标准答案（模板里「答案：略」是常态，
+   * 主观题更是本来就没有）。此时不参与 correct/total，
+   * 由 App 按自评处理（计入 short_total / short_passed）。
+   */
+  gradable: boolean;
+  correct: boolean;
+}
+
+/**
+ * 答案归一。与 App 端 logic.ts 的 normalizeAnswer 逐字符一致——
+ * 语文/英语的填空题至今在设备上用它判分，两处口径一旦分叉，
+ * 同一种写法在一边对、在另一边错，家长看到的正确率就不可信了。
+ */
+export function normalizeAnswerText(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s，。！？；：、“”‘’（）,.!?;:'"()\-—…]/g, '');
+}
+
+/** 多空填空的分隔符：孩子可能用空格、换行、顿号、分号、逗号或斜杠隔开。 */
+const FILL_SEPARATOR = /[\s、；;，,／/]+/;
+
+export function splitFillInput(value: string): string[] {
+  return value
+    .split(FILL_SEPARATOR)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+/**
+ * 把归一后的答案串切成「数字字母段」与「汉字段」。
+ * 填空题的兜底比对靠它，而不是裸 substring：`答案 7` 输入 `17`、
+ * `答案 5` 输入 `3500` 都能 substring 命中，那会把没做对判成做对——
+ * 四年级孩子看都没看懂，家长却看见 100%。按整段匹配才安全。
+ */
+export function answerTokens(value: string): string[] {
+  return value.match(/[0-9a-z]+|[\u3400-\u9fff]+/g) ?? [];
+}
+
+/** needle 的整段序列能否在 haystack 里连续出现（可从 from 之后起找）。 */
+function findSequence(
+  haystack: (string | null)[],
+  needle: string[],
+  from = 0,
+): number {
+  if (needle.length === 0) return -1;
+  for (let start = from; start + needle.length <= haystack.length; start += 1) {
+    let ok = true;
+    for (let offset = 0; offset < needle.length; offset += 1) {
+      if (haystack[start + offset] !== needle[offset]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return start;
+  }
+  return -1;
+}
+
+/**
+ * 每个正确答案都要在输入里独立占上一段（占过的段划掉，不允许复用）。
+ * 于是「3500 和 5」算对两个空，只写「3500」算错——少写的那个空不能靠
+ * 别的空里的数字蒙过去。
+ */
+export function coversAllAnswers(input: string, blanks: string[]): boolean {
+  const haystack: (string | null)[] = answerTokens(normalizeAnswerText(input));
+  for (const blank of blanks) {
+    const needle = answerTokens(blank);
+    if (needle.length === 0) return false;
+    const at = findSequence(haystack, needle);
+    if (at < 0) return false;
+    for (let offset = 0; offset < needle.length; offset += 1)
+      haystack[at + offset] = null;
+  }
+  return true;
+}
+
+/** 题库里的答案是否为空（空 = 无法自动判分）。 */
+export function hasAnswer(
+  type: QuestionType,
+  answer: AnswerPayload | null | undefined,
+): boolean {
+  if (type === 'essay') return false;
+  if (!answer) return false;
+  if (type === 'judge') return typeof answer.correct === 'boolean';
+  if (type === 'fill') return (answer.blanks ?? []).some((item) => item.trim());
+  return (answer.letters ?? []).length > 0;
+}
+
+function letterSet(letters?: string[]): string[] {
+  return [...new Set((letters ?? []).map((item) => item.trim().toUpperCase()))]
+    .filter(Boolean)
+    .sort();
+}
+
+/**
+ * 逐题判分。
+ * - single / multi：答案字母集合相等（顺序无关，多选题把 ABC 写成 BCA 也算对）。
+ * - judge：布尔值相等。没作答就是错。
+ * - fill：先按分隔符切段与 blanks 逐段比（空数必须一致）；
+ *   段数不一致时再给一次「每个空都出现在输入里」的机会，
+ *   因为「3500和5」「3500 与 5」这类连写四年级很常见，
+ *   而判成错却不说明原因，孩子只会以为自己算错了。
+ * 未作答（given 缺字段）一律判错而不是跳过：漏做必须看得见。
+ */
+export function gradeQuestion(
+  type: QuestionType,
+  expected: AnswerPayload | null | undefined,
+  given: GivenAnswer | null | undefined,
+): GradeOutcome {
+  if (!hasAnswer(type, expected)) return { gradable: false, correct: false };
+  const answer = expected as AnswerPayload;
+
+  if (type === 'judge')
+    return {
+      gradable: true,
+      correct:
+        typeof given?.correct === 'boolean' && given.correct === answer.correct,
+    };
+
+  if (type === 'fill') {
+    const wanted = (answer.blanks ?? [])
+      .map((item) => normalizeAnswerText(item))
+      .filter((item) => item.length > 0);
+    if (wanted.length === 0) return { gradable: false, correct: false };
+    const raw = (given?.text ?? '').trim();
+    if (!raw) return { gradable: true, correct: false };
+    const segments = splitFillInput(raw).map((item) => normalizeAnswerText(item));
+    // 先按顺序逐空比；段数相同但顺序写反时再按集合比一次。
+    const positional =
+      segments.length === wanted.length &&
+      wanted.every((item, index) => item === segments[index]);
+    const asSet =
+      segments.length === wanted.length &&
+      [...segments].sort().join('\u0001') === [...wanted].sort().join('\u0001');
+    if (positional || asSet) return { gradable: true, correct: true };
+    // 兜底：孩子把两空连写成一句、或给数字带了单位（「26厘米」），
+    // 只要每个答案都各自占住一段就算对。
+    return {
+      gradable: true,
+      correct: coversAllAnswers(raw, wanted),
+    };
+  }
+
+  const expectedLetters = letterSet(answer.letters);
+  const givenLetters = letterSet(given?.letters);
+  return {
+    gradable: true,
+    correct:
+      givenLetters.length > 0 &&
+      givenLetters.length === expectedLetters.length &&
+      expectedLetters.every((letter, index) => letter === givenLetters[index]),
+  };
+}
+
 /**
  * 抽卷核心：候选池（已排除最近 N 天出现过的题）→ 按题型配比分配 → 逐题型洗牌 → 汇总打散。
  * 题不足 minQuestions 道时交给服务层报 400「题库不足」，这里只如实返回能凑到的量。

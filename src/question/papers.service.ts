@@ -11,13 +11,14 @@ import {
   DEFAULT_MIX,
   QUESTION_TYPES,
   drawSeed,
+  gradeQuestion,
   paperCode,
   pickQuestions,
   type DrawCandidate,
   type QuestionType,
 } from './domain.js';
 import { toAdminDTO, type QuestionDTO } from './questions.service.js';
-import type { PaperDrawInput } from './schemas.js';
+import type { PaperDrawInput, PaperSubmitInput } from './schemas.js';
 
 const SELECT_QUESTION_COLUMNS = `
   q.id, q.code, q.course, q.grade, q.volume, q.unit, q.knowledge, q.textbook,
@@ -77,7 +78,9 @@ export class PapersService {
       );
       const hit = existing[0];
       if (hit) {
-        const paper = await this.get(userId, hit.code, 'manage');
+        // 抽卷一律返回答题视图：判分在服务端（见 submit），
+        // 抽卷时把答案一起发下去等于把 submit 的意义抹掉。
+        const paper = await this.get(userId, hit.code, 'answer');
         return { reused: true, ...paper };
       }
     }
@@ -158,7 +161,7 @@ export class PapersService {
     }
 
     const code = paperCode(input.course, input.grade, input.volume, paperId);
-    const paper = await this.get(userId, code, 'manage');
+    const paper = await this.get(userId, code, 'answer');
     return { reused: false, ...paper };
   }
 
@@ -259,23 +262,28 @@ export class PapersService {
     );
     return {
       total: Number(count[0]?.total ?? 0),
-      items: rows.map((row) => ({
-        code: row.code,
-        course: row.course,
-        grade: row.grade,
-        volume: row.volume,
-        unit: row.unit,
-        limitCount: row.limit_count,
-        rule: typeof row.rule === 'string' ? JSON.parse(row.rule) : row.rule,
-        questionCount: row.question_count,
-        status: row.status,
-        drawnDate: row.drawn_date,
-        createdAt: row.created_at,
-      })),
+      items: rows.map((row) => toPaperShape(row)),
     };
   }
 
   /** view='answer' 是 App 的答题视图（无答案）；'manage' 给网页管理端。 */
+  /**
+   * 卷内题目（管理视图形状，含答案）。sortOrder 取的是卷内顺序，
+   * 不是题目自己在题库里的顺序——同一道题出现在两张卷里可以排不同位置。
+   */
+  private async paperQuestions(paperId: number): Promise<QuestionDTO[]> {
+    const [questions] = await this.db.pool.query<RowDataPacket[]>(
+      `SELECT ${SELECT_QUESTION_COLUMNS}, pq.sort_order AS paper_sort
+         FROM paper_questions pq JOIN questions q ON q.id = pq.question_id
+        WHERE pq.paper_id = ?
+        ORDER BY pq.sort_order`,
+      [paperId],
+    );
+    return questions.map((question) =>
+      toAdminDTO({ ...question, sort_order: question.paper_sort } as never),
+    );
+  }
+
   async get(userId: number, code: string, view: 'manage' | 'answer') {
     const [paper] = await this.db.pool.query<
       (RowDataPacket & {
@@ -300,20 +308,9 @@ export class PapersService {
     );
     const row = paper[0];
     if (!row) throw new NotFoundException(`卷 ${code} 不存在`);
-    const [questions] = await this.db.pool.query<RowDataPacket[]>(
-      `SELECT ${SELECT_QUESTION_COLUMNS}, pq.sort_order AS paper_sort
-         FROM paper_questions pq JOIN questions q ON q.id = pq.question_id
-        WHERE pq.paper_id = ?
-        ORDER BY pq.sort_order`,
-      [Number(row.id)],
+    const items = (await this.paperQuestions(Number(row.id))).map((dto) =>
+      view === 'manage' ? dto : toAnswerView(dto),
     );
-    const items = questions.map((question) => {
-      const dto = toAdminDTO({
-        ...question,
-        sort_order: question.paper_sort,
-      } as never);
-      return view === 'manage' ? dto : toAnswerView(dto);
-    });
     return {
       paper: {
         code: row.code,
@@ -330,6 +327,155 @@ export class PapersService {
       },
       view,
       items,
+    };
+  }
+
+  /**
+   * 交卷并服务端判分。一张卷只有一份成绩：
+   * App 断网重放、换设备重复交，都命中 uq_paper_submissions_paper 后
+   * 原样返回首次那份（reused:true），不会重判、不会把成绩算歪。
+   * 响应把正确答案与解析一并回传——那是 App 之后能做错题重做的前提，
+   * 而此刻孩子已经答完，下发答案不再等于抄答案。
+   */
+  async submit(userId: number, code: string, input: PaperSubmitInput) {
+    const [paperRows] = await this.db.pool.query<
+      (RowDataPacket & {
+        id: number;
+        code: string;
+        course: string;
+        grade: number;
+        volume: number;
+        unit: string;
+        limit_count: number;
+        rule: unknown;
+        question_count: number;
+        status: string;
+        drawn_date: string;
+        created_at: string;
+      })[]
+    >(
+      `SELECT id, code, course, grade, volume, unit, limit_count, rule,
+              question_count, status, drawn_date, created_at
+         FROM papers WHERE owner_user_id = ? AND code = ?`,
+      [userId, code],
+    );
+    const paperRow = paperRows[0];
+    if (!paperRow) throw new NotFoundException(`卷 ${code} 不存在`);
+
+    const stored = await this.loadSubmission(paperRow.id);
+    if (stored)
+      return {
+        paper: toPaperShape(paperRow),
+        reused: true,
+        ...stored,
+      };
+
+    // 判分要答案，只能取管理形状的题目；这份 items 不出现在任何响应里。
+    const items = await this.paperQuestions(paperRow.id);
+    const attempts = new Map(input.answers.map((item) => [item.code, item]));
+    const unknown = input.answers
+      .filter((item) => !items.some((q) => q.code === item.code))
+      .map((item) => item.code);
+    if (unknown.length > 0)
+      throw new BadRequestException(
+        `这些题不在卷 ${code} 里：${unknown.slice(0, 5).join('、')}`,
+      );
+
+    let correct = 0;
+    let total = 0;
+    let skipped = 0;
+    // 逐题结果按卷内顺序，且以「卷有哪些题」为准——
+    // App 漏传某题（崩在半路）时它仍在结果里，判为未作答。
+    const results = items.map((question) => {
+      const attempt = attempts.get(question.code);
+      const outcome = gradeQuestion(
+        question.type,
+        question.answer,
+        attempt?.answer ?? undefined,
+      );
+      if (outcome.gradable) {
+        total += 1;
+        if (outcome.correct) correct += 1;
+      } else skipped += 1;
+      return {
+        code: question.code,
+        type: question.type,
+        given: attempt?.answer ?? null,
+        self: attempt?.self?.passed ?? null,
+        gradable: outcome.gradable,
+        correct: outcome.correct,
+        answer: question.answer,
+        answerRaw: question.answerRaw,
+        explanation: question.explanation,
+      };
+    });
+
+    const gradedDate = todayKey();
+    try {
+      await this.db.pool.execute(
+        `INSERT INTO paper_submissions
+           (paper_id, user_id, submission_id, correct, total, skipped,
+            graded_date, results)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          paperRow.id,
+          userId,
+          input.submissionId,
+          correct,
+          total,
+          skipped,
+          gradedDate,
+          JSON.stringify(results),
+        ],
+      );
+    } catch (error) {
+      // 并发重复交卷：另一个请求先落库了，返回它那一份，保持幂等。
+      if ((error as { code?: string }).code === 'ER_DUP_ENTRY') {
+        const raced = await this.loadSubmission(paperRow.id);
+        if (raced) return { paper: toPaperShape(paperRow), reused: true, ...raced };
+      }
+      throw error;
+    }
+
+    return {
+      paper: toPaperShape(paperRow),
+      reused: false,
+      submissionId: input.submissionId,
+      correct,
+      total,
+      skipped,
+      gradedDate,
+      results,
+    };
+  }
+
+  /** 已有成绩就读回来，不重判。results 落库时是 JSON 文本，取出后原样回传。 */
+  private async loadSubmission(paperId: number) {
+    const [rows] = await this.db.pool.query<
+      (RowDataPacket & {
+        submission_id: string;
+        correct: number;
+        total: number;
+        skipped: number;
+        graded_date: string;
+        results: unknown;
+      })[]
+    >(
+      `SELECT submission_id, correct, total, skipped, graded_date, results
+         FROM paper_submissions WHERE paper_id = ?`,
+      [paperId],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    const parsed =
+      typeof row.results === 'string' ? JSON.parse(row.results) : row.results;
+    return {
+      submissionId: row.submission_id,
+      correct: Number(row.correct),
+      total: Number(row.total),
+      skipped: Number(row.skipped),
+      gradedDate: row.graded_date,
+      results: Array.isArray(parsed) ? parsed : [],
     };
   }
 
@@ -353,6 +499,35 @@ function normalizeMix(input?: Partial<Record<QuestionType, number>>) {
   return Object.values(out).every((value) => value === 0)
     ? { ...DEFAULT_MIX }
     : out;
+}
+
+/** papers 行 → 对外 paper 形状（rule 是 JSON 列，驱动可能给对象也可能给文本）。 */
+function toPaperShape(row: {
+  code: string;
+  course: string;
+  grade: number;
+  volume: number;
+  unit: string;
+  limit_count: number;
+  rule: unknown;
+  question_count: number;
+  status: string;
+  drawn_date: string;
+  created_at: string;
+}) {
+  return {
+    code: row.code,
+    course: row.course,
+    grade: row.grade,
+    volume: row.volume,
+    unit: row.unit,
+    limitCount: row.limit_count,
+    rule: typeof row.rule === 'string' ? JSON.parse(row.rule) : row.rule,
+    questionCount: row.question_count,
+    status: row.status,
+    drawnDate: row.drawn_date,
+    createdAt: row.created_at,
+  };
 }
 
 function configDrawLimit(): number {

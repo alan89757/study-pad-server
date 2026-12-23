@@ -2,14 +2,20 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   allocateByMix,
+  answerTokens,
+  coversAllAnswers,
   dedupHash,
   drawSeed,
+  gradeQuestion,
+  hasAnswer,
   isQuestionCode,
+  normalizeAnswerText,
   paperCode,
   pickQuestions,
   questionCode,
   seededRandom,
   shuffle,
+  splitFillInput,
   splitQuestionCode,
   stemFingerprint,
   stemFingerprint as fingerprint,
@@ -248,3 +254,88 @@ test('洗牌不改动入参且分布合理', () => {
     assert.ok(value >= 0 && value < 1);
   }
 });
+
+// ---------------------------------------------------------------- 服务端判分
+
+test('答案归一与 App 端 logic.normalizeAnswer 口径一致', () => {
+  assert.equal(normalizeAnswerText(' 26 厘米 '), '26厘米');
+  assert.equal(normalizeAnswerText('B、'), 'b', '顿号会被剥掉');
+  assert.equal(normalizeAnswerText('（26）厘米'), '26厘米');
+  assert.equal(normalizeAnswerText('3,500'), '3500');
+  // 剥空白与中英文标点（含全角括号），但 `+ = ×` 这些算式符号保留——逐字符照搬前端。
+  assert.equal(normalizeAnswerText('长方形 周长=(长+宽)×2'), '长方形周长=长+宽×2');
+  assert.equal(normalizeAnswerText('ABC'), 'abc', '英文答案统一小写');
+});
+
+test('填空输入按常见分隔符切段', () => {
+  assert.deepEqual(splitFillInput('3500 5'), ['3500', '5']);
+  assert.deepEqual(splitFillInput('3500、5'), ['3500', '5']);
+  assert.deepEqual(splitFillInput('3500\n5'), ['3500', '5']);
+  assert.deepEqual(splitFillInput('3500； 5， 6'), ['3500', '5', '6']);
+  assert.deepEqual(splitFillInput('   '), []);
+});
+
+test('没有标准答案的题判为不可自动判分', () => {
+  assert.equal(hasAnswer('essay', { letters: ['A'] }), false, '主观题一律不自判');
+  assert.equal(hasAnswer('single', null), false);
+  assert.equal(hasAnswer('single', { letters: [] }), false);
+  assert.equal(hasAnswer('fill', { blanks: ['  '] }), false);
+  assert.equal(hasAnswer('judge', null), false);
+  assert.equal(hasAnswer('judge', { correct: false }), true, '「错」也是有效答案');
+  assert.equal(gradeQuestion('single', null, { letters: ['A'] }).gradable, false);
+});
+
+test('单选与多选按字母集合比，顺序无关、大小写无关', () => {
+  assert.equal(gradeQuestion('single', { letters: ['B'] }, { letters: ['B'] }).correct, true);
+  assert.equal(gradeQuestion('single', { letters: ['B'] }, { letters: ['b'] }).correct, true);
+  assert.equal(gradeQuestion('single', { letters: ['B'] }, { letters: ['A'] }).correct, false);
+  assert.equal(
+    gradeQuestion('single', { letters: ['B'] }, { letters: ['A', 'B'] }).correct,
+    false,
+    '单选答两个字母算错，不能因为包含正确项就放行',
+  );
+  assert.equal(
+    gradeQuestion('multi', { letters: ['A', 'C', 'D'] }, { letters: ['D', 'A', 'C'] }).correct,
+    true,
+  );
+  assert.equal(gradeQuestion('multi', { letters: ['A', 'C'] }, { letters: ['A'] }).correct, false);
+});
+
+test('判断题认布尔答案，未作答判错而不是跳过', () => {
+  assert.equal(gradeQuestion('judge', { correct: true }, { correct: true }).correct, true);
+  assert.equal(gradeQuestion('judge', { correct: false }, { correct: false }).correct, true);
+  assert.equal(gradeQuestion('judge', { correct: true }, { correct: false }).correct, false);
+  assert.equal(gradeQuestion('judge', { correct: true }, undefined).correct, false);
+  assert.equal(gradeQuestion('judge', { correct: true }, undefined).gradable, true);
+});
+
+test('答案切段只认数字字母段与汉字段', () => {
+  assert.deepEqual(answerTokens('26厘米'), ['26', '厘米']);
+  assert.deepEqual(answerTokens('3500和5'), ['3500', '和', '5']);
+  assert.deepEqual(answerTokens('ac=(b+c)*2'), ['ac', 'b', 'c', '2']);
+  assert.ok(coversAllAnswers('3500厘米和5厘米', ['3500', '5']));
+  assert.ok(!coversAllAnswers('3500', ['3500', '5']));
+});
+
+test('填空：先按序逐空比，再退到集合与整段覆盖', () => {
+  const two = { blanks: ['3500', '5'] };
+  assert.equal(gradeQuestion('fill', two, { text: '3500 5' }).correct, true);
+  assert.equal(gradeQuestion('fill', two, { text: '3500、5' }).correct, true);
+  assert.equal(gradeQuestion('fill', two, { text: '3500厘米和5厘米' }).correct, true);
+  assert.equal(
+    gradeQuestion('fill', two, { text: '5 3500' }).correct,
+    true,
+    '两个空都写对但顺序颠倒，四年级不该判错',
+  );
+  assert.equal(gradeQuestion('fill', two, { text: '3500' }).correct, false);
+  assert.equal(gradeQuestion('fill', two, { text: '' }).correct, false);
+  assert.equal(gradeQuestion('fill', two, undefined).correct, false);
+  assert.equal(gradeQuestion('fill', { blanks: ['26'] }, { text: '26厘米' }).correct, true);
+  assert.equal(gradeQuestion('fill', { blanks: ['26'] }, { text: '25' }).correct, false);
+  // 短答案不能靠子串蒙对：17 里含 7，但 17 不是 7。
+  assert.equal(gradeQuestion('fill', { blanks: ['7'] }, { text: '17' }).correct, false);
+  assert.equal(gradeQuestion('fill', { blanks: ['5'] }, { text: '3500' }).correct, false);
+  // 粘成一串的数字无法判断是哪两个空，宁可判错让孩子重看解析。
+  assert.equal(gradeQuestion('fill', two, { text: '35005' }).correct, false);
+});
+

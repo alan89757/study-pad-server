@@ -1357,8 +1357,16 @@ test(
       assert.equal(drawn.body.items.length, 4, '库存只有 4 题，出满即可');
       const types = drawn.body.items.map((item) => item.type).sort();
       assert.deepEqual(types, ['essay', 'fill', 'judge', 'single']);
-      // 管理视图带答案
-      assert.ok(drawn.body.items[0].answer !== undefined);
+      // 抽卷响应同样不下发答案：判分在服务端（见 /papers/:code/submit），
+      // 这里若漏剥，孩子抓一次抽卷请求就能抄完整张卷。
+      for (const item of drawn.body.items) {
+        assert.equal(item.answer, undefined, '抽卷响应不得带答案');
+        assert.equal(item.answerRaw, undefined);
+        assert.equal(item.explanation, undefined, '抽卷响应不得带解析');
+        assert.equal(item.audioScript, undefined);
+        assert.ok(item.stem, '题面照常给');
+        assert.ok(Array.isArray(item.options) || item.options === null);
+      }
 
       const second = await call('POST', '/papers/draw', {
         token,
@@ -1611,6 +1619,203 @@ test(
       });
       assert.equal(session.status, 200, JSON.stringify(session.body));
       assert.equal(session.body.inserted, 1);
+    });
+
+    await t.test('交卷：服务端判分、一张卷只有一份成绩、答案只在交卷后下发', async () => {
+      // 新批题落在四年级下册，避开前面周长那批（已有一题被软删）。
+      const imported = await call('POST', '/questions/import', {
+        token,
+        body: {
+          source: { filename: '四下期中.xlsx', kind: 'xlsx' },
+          course: 'math',
+          grade: 4,
+          volume: 2,
+          unit: '期中',
+          questions: [
+            {
+              type: 'single',
+              stem: '单选：2+3=（　　）。',
+              options: [
+                { key: 'A', text: '5' },
+                { key: 'B', text: '6' },
+              ],
+              answer: { letters: ['A'] },
+              explanation: '2+3 等于 5。',
+            },
+            {
+              type: 'judge',
+              stem: '判断：0 是偶数。',
+              answer: { correct: true },
+              explanation: '0 能被 2 整除，是偶数。',
+            },
+            {
+              type: 'fill',
+              stem: '填空：周长（　）厘米，边长（　）厘米。',
+              answer: { blanks: ['26', '5'] },
+              explanation: '周长 26，边长 5。',
+            },
+            {
+              // 模板里「答案：略」的常态：没有标准答案，服务端不能自判。
+              type: 'fill',
+              stem: '填空：略（　）。',
+              answerRaw: '略',
+              explanation: '见课堂讲解。',
+            },
+            { type: 'essay', stem: '写出你的思考过程。', answerRaw: '略' },
+          ],
+        },
+      });
+      assert.equal(imported.status, 200, JSON.stringify(imported.body));
+      assert.equal(imported.body.inserted, 5);
+      const [single, judge, fill, fillNa, essay] = imported.body.items.map(
+        (item) => item.code,
+      );
+
+      // 按章节抽卷：四下那批已有 2 道 unit 为空的题，锁在「期中」这一单元里才只有这 5 题。
+      const paper = await call('POST', '/papers/draw', {
+        token,
+        body: { course: 'math', grade: 4, volume: 2, unit: '期中' },
+      });
+      assert.equal(paper.status, 200, JSON.stringify(paper.body));
+      const paperCode = paper.body.paper.code;
+      assert.equal(paper.body.items.length, 5);
+
+      // 卷外的题号必须挡下来（App 串卷时会把另一张卷的答案塞进来）。
+      const stranger = await call('POST', `/papers/${paperCode}/submit`, {
+        token,
+        body: {
+          submissionId: 'sub-stranger',
+          answers: [{ code: 'math_4_1_0002', answer: { letters: ['B'] } }],
+        },
+      });
+      assert.equal(stranger.status, 400, JSON.stringify(stranger.body));
+      assert.match(stranger.body.message, /不在卷/);
+
+      const pointsBefore = (await call('GET', '/snapshot', { token })).body
+        .points;
+
+      const first = await call('POST', `/papers/${paperCode}/submit`, {
+        token,
+        body: {
+          submissionId: 'sub-1',
+          answers: [
+            // 小写字母也要认（App 上报的是选项 key，键盘/复制都可能带大小写）。
+            { code: single, answer: { letters: ['a'] } },
+            { code: judge, answer: { correct: false } },
+            // 两空连写还带了单位：靠整段覆盖判对。
+            { code: fill, answer: { text: '26厘米和5厘米' } },
+            { code: fillNa },
+            { code: essay, self: { passed: true } },
+          ],
+        },
+      });
+      assert.equal(first.status, 200, JSON.stringify(first.body));
+      assert.equal(first.body.reused, false);
+      assert.equal(first.body.submissionId, 'sub-1');
+      assert.equal(first.body.total, 3, '只有 3 题有标准答案');
+      assert.equal(first.body.correct, 2, '单选对、判断错、填空对');
+      assert.equal(first.body.skipped, 2, '「答案：略」与主观题不参与判分');
+      assert.match(first.body.gradedDate, /^\d{4}-\d{2}-\d{2}$/);
+      assert.equal(first.body.results.length, 5, '未提交的题也要出现在结果里');
+      assert.deepEqual(
+        first.body.results.map((item) => item.code),
+        paper.body.items.map((item) => item.code),
+        '逐题结果按卷内顺序（抽卷会打散，不等于录入顺序）',
+      );
+      const byCode = Object.fromEntries(
+        first.body.results.map((item) => [item.code, item]),
+      );
+      assert.equal(byCode[single].correct, true);
+      assert.deepEqual(byCode[single].answer, { letters: ['A'] });
+      assert.equal(byCode[single].explanation, '2+3 等于 5。');
+      assert.equal(byCode[judge].correct, false);
+      assert.deepEqual(byCode[judge].given, { correct: false });
+      assert.equal(byCode[fill].correct, true);
+      assert.deepEqual(byCode[fill].answer, { blanks: ['26', '5'] });
+      assert.equal(byCode[fillNa].gradable, false);
+      assert.equal(byCode[fillNa].correct, false);
+      assert.equal(byCode[fillNa].given, null, '没做也要留痕');
+      assert.equal(byCode[essay].gradable, false);
+      assert.equal(byCode[essay].self, true, '主观题自评只留痕');
+
+      // 交卷之后才有答案：抽卷那一刻是没有的（上面已断言）。
+      assert.equal(
+        (await call('GET', `/papers/${paperCode}`, { token })).body.items[0]
+          .answer,
+        undefined,
+        '答题视图始终不下发答案',
+      );
+
+      const replay = await call('POST', `/papers/${paperCode}/submit`, {
+        token,
+        body: {
+          submissionId: 'sub-1',
+          answers: [{ code: single, answer: { letters: ['b'] } }],
+        },
+      });
+      assert.equal(replay.status, 200);
+      assert.equal(replay.body.reused, true, '断网重放必须命中同一份成绩');
+      assert.equal(replay.body.correct, 2, '重放不得重判');
+      assert.deepEqual(replay.body.results, first.body.results);
+
+      const another = await call('POST', `/papers/${paperCode}/submit`, {
+        token,
+        body: {
+          submissionId: 'sub-2',
+          answers: [{ code: single, answer: { letters: ['b'] } }],
+        },
+      });
+      assert.equal(another.body.reused, true);
+      assert.equal(
+        another.body.submissionId,
+        'sub-1',
+        '一张卷只有一份成绩，换提交号也不能覆盖',
+      );
+      assert.equal(another.body.correct, 2);
+
+      assert.equal(
+        (await call('GET', '/snapshot', { token })).body.points,
+        pointsBefore,
+        '交卷本身不动积分账本',
+      );
+    });
+
+    await t.test('practice 技能：数学练习错题能上行，未知技能仍被拒', async () => {
+      const created = await call('POST', '/errors', {
+        token,
+        body: {
+          id: 'q:math-practice-1',
+          kind: 'question',
+          subject: 'math',
+          questionCode: 'math_4_1_0003',
+          unit: '周长',
+          skill: 'practice',
+          questionKind: 'choice',
+          prompt: '周长相等的两个长方形，面积一定相等吗？',
+          options: ['√ 对', '× 错'],
+          answerIndex: 1,
+          explanation: '不一定。',
+        },
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.body));
+      const listed = (await call('GET', '/errors?subject=math', { token })).body;
+      assert.equal(
+        listed.find((item) => item.id === 'q:math-practice-1').skill,
+        'practice',
+      );
+      const bogus = await call('POST', '/errors', {
+        token,
+        body: {
+          id: 'q:math-practice-2',
+          kind: 'question',
+          subject: 'math',
+          skill: 'bogus',
+          questionKind: 'choice',
+          prompt: 'x',
+          options: ['a', 'b'],
+        },
+      });
+      assert.equal(bogus.status, 400, '技能值仍然收得很紧');
     });
 
     await t.test('题库用例全程没有把错误吞成 500', () => {

@@ -161,10 +161,32 @@ POST   /api/questions/delete                { codes: [...] } → { deleted, arch
 GET    /api/import-batches                  批次列表
 DELETE /api/import-batches/:id              整批撤销（软删该批创建的题）
 POST   /api/papers/draw                     抽一卷并落库；同日幂等，redraw=true 先作废旧卷
+                                            ⚠ 响应是答题视图：与 GET /papers/:code 一样剥掉答案
 GET    /api/papers                          卷列表
 GET    /api/papers/:code                    ?view=answer（默认，服务端剥掉答案）| ?view=manage
+POST   /api/papers/:code/submit             交卷：服务端判分，返回逐题对错 + 正确答案 + 解析
 DELETE /api/papers/:code                    作废，不物理删
 ```
+
+`POST /api/papers/:code/submit` 的契约（App 交卷链路的落点，`sql/004_math_practice.sql`）：
+
+- 请求 `{ submissionId, answers: [{ code, answer?, self? }] }`。`answer` 三选一：
+  `{letters:[…]}`（单选/多选）、`{correct:bool}`（判断）、`{text:"…"}`（填空，交**原始文本**）；
+  缺省 = 没做，服务端判错而不是跳过。`self:{passed}` 是主观题自评，不参与判分只留痕。
+  **填空题刻意不让客户端切段**：切分与逐空比对属于服务端的判分口径，
+  抄一份进 APK 就等于有了第二套真值。
+- 响应 `{ paper, reused, submissionId, correct, total, skipped, gradedDate, results[] }`；
+  `results` 按**卷内顺序**且覆盖整卷（App 漏传的题也在里面，`given:null`），
+  每题带 `gradable / correct / answer / answerRaw / explanation`。
+- **一张卷只有一份成绩**（`paper_submissions` 上 `UNIQUE(paper_id)`）：
+  断网重放、换设备重复交、事后想改答案，一律原样返回首次那份并标 `reused:true`。
+  App 因此可以放心把交卷丢进 outbox 重放。
+- `gradable:false` 的情况：主观题，以及库里 `answer` 为空（模板里「答案：略」）的客观题。
+  这类题不计入 `correct/total`，App 侧计进 `short_total/short_passed`。
+- 判分只在服务端发生 → **抽卷响应也不再下发答案**（原本 `draw` 返回管理视图，
+  交卷接口存在后它就成了漏点）。网页端「试抽」弹窗改为勾选时另发
+  `GET /api/papers/:code?view=manage`。
+- 交卷**不动积分账本**：本期数学练习不给分（见 §12.4）。
 
 `/api/stats` 输出的字段名与前端 `Stats` / `Badge[]` 接口**保持一致**，ParentScreen 只做渲染，不再自己算。
 
@@ -293,6 +315,25 @@ TOTAL_PHOTO_BYTES=1610612736
    - 存储的 `date` 确为设备本地日 `2026-12-22`（非 UTC 偏移值），API 返回已归一 ISO
    - 服务端派生 `streak=1 / daysStudied=1 / tasksDone=1 / writingCount=1` 与本机一致
 9. ⏳ ECS 上线（仍需你提供 Workbench 探测：`node -v / git --version / df -h /`）
+10. ✅ `sql/004_math_practice.sql` + `POST /api/papers/:code/submit` + `draw` 改答题视图
+    + **App 数学接入**（详见 §12.4）：
+    - 单测 54 例、e2e 45 例全绿，`pnpm typecheck` / `oxlint` 0 错
+    - 本机 `study_pad` 已迁移；`scripts/verify-paper-chain.mjs` 跑通 19 项断言
+    - 落库核对：`paper_submissions(correct=4,total=5,skipped=1,results 6 条)`、
+      `study_sessions(subject=math,skill=quiz,short_total=1)`、
+      `study_errors(skill=practice,question_code=math_4_1_0002,answer_index=0)`、
+      `study_point_events` **未被交卷改动**（本期数学不给分）
+    - ⚠ 同步改了 `study-pad-web`：`draw` 不再带答案后，「试抽」弹窗的「显示答案」
+      改为另发 `GET /api/papers/:code?view=manage`
+
+### 实现 §12.4 时新发现的口径问题
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| 15 | `study_errors.skill` 只有 `reading/listening`，而 `schemas.ts` 对 `kind='question'` **强制**要求 skill | 004 追加 `practice`；数学错题不再被迫谎报成「阅读」 |
+| 16 | 抽卷时判分答案随 `draw` 一起下发，使 §12.3 的「答题视图剥答案」形同虚设 | `draw` 改用答题视图；网页端配套改 |
+| 17 | 填空题若由客户端切段，判分口径就有了第二份实现（APK 里那份） | 交原始文本，切段与逐空比对全在服务端 `gradeQuestion` |
+| 18 | 题库里「答案：略」的客观题 `answer=null`，端上无从判对错 | 引入 `gradable:false`：不计入 `correct/total`，App 侧转成自评口径（`short_*`） |
 
 ### 真机验证时发现的前端缺陷
 
@@ -358,15 +399,43 @@ TOTAL_PHOTO_BYTES=1610612736
 答题视图 `GET /api/papers/:code`（默认）**在服务端剥掉** `answer`/`answerRaw`/`explanation`/`audioScript`。
 现网是明文 HTTP + 共享 `X-API-Key`（密钥会进 APK），客户端隐藏答案挡不住抓包，只能靠服务端不下发。
 
-### 12.4 下期：App 接入（已定，未实现）
+### 12.4 App 接入（已实现）
 
-- 数学 tab 读 `GET /api/papers/today` 或直接按章节 `GET /api/questions`；contentId 用 `paper.code`（`math_4_1_p12`）
-- 判分复用现成的 `QuestionFlow`：`single`→`answerIndex`、`fill`→`acceptable`、`judge`→展开成"对/错"两选项、`essay`→自评走 `short_total/short_passed`
-- **多选与多空填空是已知能力缺口**：RN 的 `answerIndex` 是单值、`checkFill()` 拿整条输入比整个数组，
-  两者都判不了。网页录题不受限（题库要存得下真实卷子），App 侧先把这两类降级成"纸上做 + 自评"
-- 删掉写死的 56 道题 + 语文/英语内容时，必须同步改 `WEEK_PLANS` 的 `target.id`（否则那些任务永不可完成、全勤 +20 失效）
-  与 `scripts/generate-audio.mjs`；`chineseReadings[].questions = []` 会让 `QuestionFlow` 崩（`questions[0]` 为 undefined），要加空态保护
-- `src/config.ts` 里那个 `SERVER_SUPPORTS_MATH` 开关的前置条件（ENUM 加 math）本次已完成
+实现时与本页原方案有 **4 处偏离**，都是动手前确认过的决策，不是顺手改的：
+
+| 原方案 | 实际做成 | 为什么 |
+| --- | --- | --- |
+| 「判分复用现成的 `QuestionFlow`」，端上按 `answerIndex`/`acceptable` 判 | **服务端判分**（新增 `submit`），App 只做整卷作答与结果展示 | `QuestionFlow` 判分要求答案在设备上，而 §12.3 刚刚论证过「答案不能下发」。端上判分与剥答案两件事不可能同时为真 |
+| 数学 tab 读 `GET /api/papers/today` | 读 **`POST /api/papers/draw`** | 后端从来没有 `papers/today` 这条路由（实测 404）；`draw` 本身同日幂等，多调一次返回同一张卷，不需要再包一层 |
+| 多选与多空填空「App 判不了 → 降级纸上做+自评」 | 多空填空题**由服务端判**（交原始文本，服务端切段逐空比）；多选仍不做（`mix.multi=0` 由 App 显式钉死） | 缺口本来只因端上 `answerIndex` 是单值；判分搬到服务端后多空不再是能力缺口 |
+| 删掉写死的 56 道题并同步改 `WEEK_PLANS` / `generate-audio.mjs` | **内置语文/英语内容一行不动**，数学另起一套模型 | 语文/英语后续要重构成与数学同流程，现在拆它们等于返工。`chineseReadings[].questions=[]` 那个空态崩溃点也一并留给重构 |
+
+已落地的部分：
+
+- `src/config.ts` 运行期探测 `GET /subjects` 的 `math` + `GET /auth/me` 的册次，
+  缓存进 `xiaobu:caps:v1`。DESIGN 早先提到的 `SERVER_SUPPORTS_MATH` 开关就是它——
+  做成运行期而不是编译期常量，是因为服务地址本来就可在家长页改，
+  写死进构建等于换后端要重打包。
+- `src/api/client.ts` 加 `subjects / me / patchMe / drawPaper / paper / submitPaper`，
+  返回一律过一次收敛映射（驱动可能缺字段）。
+- `src/sync/outbox.ts` 加 `paperSubmit` 操作（同一张卷只保留最后一次作答），
+  `src/sync/engine.ts` 判分成功后广播结果 —— 于是**交卷完全复用既有的重放/退避/离线策略**，
+  不必为数学再造一套"交卷重试"。
+- `src/screens/Math.tsx`：底栏新增「数学」tab（`今天 · 数学 · 语文 · 英语 · 错题本 · 家长`），
+  整卷作答 → 交卷 → 结果页（逐题对错 + 正确答案 + 解析）→ 再练一遍（不记录）。
+- 记录与错题：session 记 `subject:'math'`、`skill:'quiz'`、`contentId=paper.code`；
+  做错的题按现有形态回填进错题本（`skill='practice'`、带 `questionCode` 与可比对的答案），
+  所以错题本的重做、连对 2 次掌握、`review:<id>` 发分这条链路一行没改。
+- 家长页「云端同步」区里加：年级册次选择器（`PATCH /auth/me`）与「重新抽今日数学卷」（二次确认）。
+
+**本期刻意不做**：数学不进 `WEEK_PLANS`、不给积分、不计学习天数。
+`+10` 只由 `study_task_done` 行触发，而数学不产生该行，所以做完一张卷在家长看板上
+只体现为「小测正确率」多了一个样本（`skill='quiz'` 口径），`daysStudied`/`streak` 不受影响。
+将来把数学正式排进计划时，要同时改 `WEEK_PLANS` 的 `target` 与全勤判定。
+
+验收：`scripts/verify-paper-chain.mjs`（在 App 仓库）用 App 的同一串请求跑完整链路，
+19 项断言全过；`paper_submissions` / `study_sessions` / `study_errors(math)` 落行已核对，
+积分账本确认未被交卷改动。
 
 
 

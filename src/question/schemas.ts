@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CLIENT_ID } from '../study/domain.js';
 import {
   QUESTION_TYPES,
   validateAnswerShape,
@@ -19,6 +20,10 @@ const course = z.string().regex(/^[a-z][a-z0-9_]{1,31}$/, {
   message: 'course 只允许小写字母、数字与下划线',
 });
 const text = (max: number) => z.string().max(max);
+/** 客户端生成的业务 id，字符集与 study 侧完全一致（同一套幂等键约定）。 */
+const clientId = z.string().regex(CLIENT_ID, {
+  message: 'submissionId 只允许字母、数字、冒号、下划线、连字符，长度 1～128',
+});
 
 /** 年级/册次是数字，不能用 z.enum（zod 的 enum 只收字符串字面量）。 */
 const gradeSchema = z.number().int().min(1).max(6, {
@@ -184,3 +189,64 @@ export const paperDrawSchema = z
   })
   .strict();
 export type PaperDrawInput = z.infer<typeof paperDrawSchema>;
+
+// ---------------------------------------------------------------------------
+// 交卷（服务端判分）
+// ---------------------------------------------------------------------------
+
+/**
+ * 孩子的作答。刻意不复用入库的 answerSchema：填空题交的是原始文本，
+ * 切分与逐空比对属于服务端的判分口径，让客户端自己切成 blanks 数组
+ * 就等于把口径复制进 APK——以后改口径要发两次版。
+ */
+const givenAnswerSchema = z
+  .object({
+    letters: z
+      .array(z.string().regex(/^[A-Ea-e]$/, { message: '选项字母只支持 A～E' }))
+      .max(5)
+      .optional(),
+    correct: z.boolean().optional(),
+    text: z.string().max(4000).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.letters !== undefined ||
+      value.correct !== undefined ||
+      value.text !== undefined,
+    { message: '作答至少要包含 letters / correct / text 之一' },
+  );
+
+export const paperSubmitSchema = z
+  .object({
+    /** 客户端生成的提交号：断网重放靠它返回同一份成绩，而不是重判一次。 */
+    submissionId: clientId,
+    answers: z
+      .array(
+        z
+          .object({
+            code: z.string().min(1).max(64),
+            /** 缺省或 null = 这道题没做，服务端判错（漏做必须看得见）。 */
+            answer: givenAnswerSchema.nullish(),
+            /** 主观题自评，不参与 correct/total，只留痕。 */
+            self: z.object({ passed: z.boolean() }).strict().nullish(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(200),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const seen = new Set<string>();
+    value.answers.forEach((item, index) => {
+      if (seen.has(item.code))
+        ctx.addIssue({
+          code: 'custom',
+          path: ['answers', index, 'code'],
+          message: `同一道题提交了两次：${item.code}`,
+        });
+      seen.add(item.code);
+    });
+  });
+export type PaperSubmitInput = z.infer<typeof paperSubmitSchema>;
