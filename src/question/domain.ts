@@ -157,9 +157,15 @@ export function validateAnswerShape(
   optionKeys: string[],
   answer: AnswerPayload | null,
 ): AnswerShape {
+  /**
+   * 「没有标准答案」是所有题型都允许的状态。
+   * 两份模板里填空题与简述题都出现过 `答案：略`（真实答案写在解析里），
+   * 强行要求答案会让一整批导入被 400 挡回去，而用户能改的只有解析文本。
+   * 解析端对此给黄色警告「该题无法自动判分」，落库 answer=NULL、原文留 answer_raw，
+   * 判分能力由使用方（App 自评）兜住。
+   */
+  if (!answer) return { ok: true };
   if (type === 'essay') return { ok: true };
-  if (!answer)
-    return { ok: false, path: 'answer', message: '该题型必须给出答案' };
   if (type === 'judge') {
     return typeof answer.correct === 'boolean'
       ? { ok: true }

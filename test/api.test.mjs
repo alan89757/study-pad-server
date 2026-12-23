@@ -1072,6 +1072,45 @@ test(
       assert.equal(twin.body.inserted, 0);
     });
 
+    await t.test(
+      '答案「略」（answer=null）允许入库，任何题型都是',
+      async () => {
+        // 用户模板里就有一道填空题写成 答案：略、真实答案在解析里。
+        // 后端若强行要求答案，整批导入会被 400 挡掉。
+        const res = await call('POST', '/questions/import', {
+          token,
+          body: {
+            source: { filename: '略.xlsx', kind: 'xlsx' },
+            course: 'math',
+            grade: 4,
+            volume: 2,
+            questions: [
+              {
+                type: 'fill',
+                stem: '把古诗补充完整：（　　），疑是地上霜。',
+                answer: null,
+                answerRaw: '略',
+                explanation: '床前明月光。',
+              },
+              {
+                type: 'judge',
+                stem: '0 是自然数。',
+                answer: null,
+                answerRaw: '略',
+              },
+            ],
+          },
+        });
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        assert.equal(res.body.inserted, 2);
+        const fill = await call('GET', `/questions/${res.body.items[0].code}`, {
+          token,
+        });
+        assert.equal(fill.body.answer, null);
+        assert.equal(fill.body.answerRaw, '略');
+      },
+    );
+
     await t.test('结构非法的题一律 400，且错误指回字段', async () => {
       const bad = [
         [
@@ -1187,16 +1226,34 @@ test(
       assert.equal(scoped.status, 200);
       assert.equal(scoped.body.total, 4);
       assert.equal(
-        (await call('GET', '/questions?type=judge', { token })).body.total,
+        (
+          await call(
+            'GET',
+            '/questions?course=math&grade=4&volume=1&type=judge',
+            { token },
+          )
+        ).body.total,
         1,
       );
       assert.equal(
-        (await call('GET', '/questions?q=篱笆', { token })).body.total,
+        (
+          await call('GET', '/questions?course=math&grade=4&volume=1&q=篱笆', {
+            token,
+          })
+        ).body.total,
         1,
         '关键词只命中题干含该词的那道',
       );
       assert.equal(
-        (await call('GET', '/questions?unit=不存在', { token })).body.total,
+        (
+          await call(
+            'GET',
+            '/questions?course=math&grade=4&volume=1&unit=不存在',
+            {
+              token,
+            },
+          )
+        ).body.total,
         0,
       );
       const batches = await call('GET', '/import-batches', { token });
@@ -1256,6 +1313,26 @@ test(
           })
         ).status,
         400,
+      );
+      assert.equal(
+        (
+          await call('PATCH', '/questions/math_4_1_0002', {
+            token,
+            body: { type: 'judge', options: null, answer: { correct: false } },
+          })
+        ).status,
+        200,
+        '判断题接受 options:null（网页编辑抽屉就这么发）',
+      );
+      const cleared = await call('PATCH', '/questions/math_4_1_0002', {
+        token,
+        body: { unit: null, knowledge: null, textbook: null },
+      });
+      assert.equal(cleared.status, 200);
+      // 这三列 NOT NULL DEFAULT ''，传 null 必须回落空串而不是撞约束变 500
+      assert.deepEqual(
+        [cleared.body.unit, cleared.body.knowledge, cleared.body.textbook],
+        ['', '', ''],
       );
       assert.equal(
         (
@@ -1342,11 +1419,27 @@ test(
       assert.equal(removed.status, 200);
       assert.equal(removed.body.mode, 'archived');
       assert.equal(
-        (await call('GET', '/questions?status=active', { token })).body.total,
+        (
+          await call(
+            'GET',
+            '/questions?course=math&grade=4&volume=1&status=active',
+            {
+              token,
+            },
+          )
+        ).body.total,
         3,
       );
       assert.equal(
-        (await call('GET', '/questions?status=archived', { token })).body.total,
+        (
+          await call(
+            'GET',
+            '/questions?course=math&grade=4&volume=1&status=archived',
+            {
+              token,
+            },
+          )
+        ).body.total,
         1,
       );
       // 已进过 p1 这张卷，物理删除必须被拒。

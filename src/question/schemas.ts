@@ -122,15 +122,18 @@ export const questionPatchSchema = z
   .object({
     type: z.enum(QUESTION_TYPES).optional(),
     stem: z.string().min(1).max(8000).optional(),
-    options: z.array(optionSchema).max(5).optional(),
+    // null = 明确清空选项（判断题/填空题/主观题不落选项）
+    options: z.array(optionSchema).max(5).nullable().optional(),
     answer: answerSchema.nullable().optional(),
     answerRaw: text(500).nullable().optional(),
     explanation: text(8000).nullable().optional(),
     material: text(8000).nullable().optional(),
     audioScript: text(8000).nullable().optional(),
-    unit: text(64).optional(),
-    knowledge: text(80).optional(),
-    textbook: text(40).optional(),
+    // 这三列库里是 NOT NULL DEFAULT ''，但客户端（网页编辑抽屉的清空操作）
+    // 会传 null，所以 zod 侧接住，服务层再回落成 ''。
+    unit: text(64).nullable().optional(),
+    knowledge: text(80).nullable().optional(),
+    textbook: text(40).nullable().optional(),
     sortOrder: z.number().int().min(0).max(100000).optional(),
     status: z.enum(['active', 'archived']).optional(),
   })

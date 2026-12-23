@@ -161,7 +161,13 @@ test('答案字母越界、单选多字母、填空空段都被拒', () => {
     false,
   );
   assert.equal(validateAnswerShape('essay', [], null).ok, true, '答案"略"合法');
-  assert.equal(validateAnswerShape('single', keys, null).ok, false);
+  // 「没有标准答案」对所有题型都合法（模板里填空题也写 略，真实答案在解析里）
+  assert.equal(validateAnswerShape('single', keys, null).ok, true);
+  assert.equal(validateAnswerShape('judge', [], null).ok, true);
+  assert.equal(validateAnswerShape('fill', [], null).ok, true);
+  // 但给了答案对象却是空的，仍然要拦
+  assert.equal(validateAnswerShape('single', keys, {}).ok, false);
+  assert.equal(validateAnswerShape('fill', [], { blanks: [] }).ok, false);
 });
 
 // ---------------------------------------------------------------- 抽卷

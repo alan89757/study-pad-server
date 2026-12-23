@@ -483,9 +483,11 @@ export class QuestionsService {
     if (input.explanation !== undefined) put('explanation', input.explanation);
     if (input.material !== undefined) put('material', input.material);
     if (input.audioScript !== undefined) put('audio_script', input.audioScript);
-    if (input.unit !== undefined) put('unit', input.unit);
-    if (input.knowledge !== undefined) put('knowledge', input.knowledge);
-    if (input.textbook !== undefined) put('textbook', input.textbook);
+    // unit / knowledge / textbook 三列是 NOT NULL DEFAULT ''，
+    // 客户端传 null 只能落成空串，否则会撞约束掉 500。
+    if (input.unit !== undefined) put('unit', input.unit ?? '');
+    if (input.knowledge !== undefined) put('knowledge', input.knowledge ?? '');
+    if (input.textbook !== undefined) put('textbook', input.textbook ?? '');
     if (input.sortOrder !== undefined) put('sort_order', input.sortOrder);
     if (input.status !== undefined) put('status', input.status);
     if (sets.length === 0) throw new BadRequestException('没有要修改的字段');
